@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useContext, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useContext, useRef } from 'react';
 import {
   StyleSheet,
   Text,
@@ -6,9 +6,7 @@ import {
   ScrollView,
   Dimensions,
   Image,
-  Modal,
   TouchableOpacity,
-  ImageBackground,
   Animated,
   Easing,
 } from 'react-native';
@@ -20,6 +18,7 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import { BikeContext } from '../context/BikeContext';
 import NotificationBell from './NotificationBell';
 import { NotificationService } from '../utils/NotificationService';
+import WeeklyGoalCelebrationModal from './WeeklyGoalCelebrationModal';
 import WeeklyGoalsSetupModal from './WeeklyGoalsSetupModal';
 import { getExerciseStreak, listExerciseRecords } from '../utils/exerciseStorage';
 import {
@@ -28,6 +27,8 @@ import {
   WEEKLY_GOALS_KEY,
   getMondayOfWeek,
   getNextMondayOfWeek,
+  getRecordsForCurrentWeek,
+  areWeeklyGoalsComplete,
   normalizeWeeklyGoals,
   normalizeStepsGoal,
 } from '../utils/weeklyGoals';
@@ -36,41 +37,6 @@ import {
 
 const { width } = Dimensions.get('window');
 const PROFILE_STORAGE_KEY = 'userProfile';
-const ACTIVITY_HEADER_IMAGES = {
-  indoor: require('../../assets/header_indoor.png'),
-  walk: require('../../assets/header_walk.png'),
-};
-const CELEBRATION_CARD_CONFIG = [
-  {
-    key: 'time',
-    label: 'Tempo ativo',
-    icon: 'time-outline',
-    color: '#60A5FA',
-    targetLabel: 'Meta semanal',
-  },
-  {
-    key: 'calories',
-    label: 'Calorias',
-    icon: 'flame-outline',
-    color: '#F97316',
-    targetLabel: 'Meta semanal',
-  },
-  {
-    key: 'distance',
-    label: 'Distancia',
-    icon: 'map-outline',
-    color: '#22D3EE',
-    targetLabel: 'Meta semanal',
-  },
-  {
-    key: 'averageSpeed',
-    label: 'Velocidade media',
-    icon: 'speedometer-outline',
-    color: '#34D399',
-    targetLabel: 'Ritmo da semana',
-  },
-];
-
 const parseDecimalValue = (value) => {
   if (value === null || value === undefined || value === '') return 0;
   if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
@@ -115,6 +81,9 @@ const getLongestExerciseStreak = (exerciseRecords) => {
 export default function HomeScreen() {
   const router = useRouter();
   const [records, setRecords] = useState([]);
+  const [recordsLoaded, setRecordsLoaded] = useState(false);
+  const [weeklyGoalsLoaded, setWeeklyGoalsLoaded] = useState(false);
+  const [weekStateLoaded, setWeekStateLoaded] = useState(false);
   const [profile, setProfile] = useState(null);
   const [activeTracker, setActiveTracker] = useState('indoor');
   const [greeting, setGreeting] = useState('Painel');
@@ -144,26 +113,11 @@ export default function HomeScreen() {
   const [weeklyGoalsByType, setWeeklyGoalsByType] = useState(DEFAULT_WEEKLY_GOALS);
   const [showCelebration, setShowCelebration] = useState(false);
   const [celebrationType, setCelebrationType] = useState('indoor');
-  const [celebrationPercents, setCelebrationPercents] = useState(() =>
-    CELEBRATION_CARD_CONFIG.reduce((acc, card) => ({ ...acc, [card.key]: 0 }), {})
-  );
+  const [celebrationSnapshot, setCelebrationSnapshot] = useState(null);
   const goalsCompletedByTypeRef = useRef({ indoor: false, walk: false });
-  const titleReveal = useRef(new Animated.Value(0)).current;
-  const messageReveal = useRef(new Animated.Value(0)).current;
+  const goalsCelebrationDismissedByTypeRef = useRef({ indoor: false, walk: false });
   const activityCardPress = useRef(new Animated.Value(0)).current;
   const insightProgressAnimation = useRef(new Animated.Value(0)).current;
-  const cardRevealAnims = useRef(
-    CELEBRATION_CARD_CONFIG.reduce((acc, card) => {
-      acc[card.key] = new Animated.Value(0);
-      return acc;
-    }, {})
-  ).current;
-  const cardProgressAnims = useRef(
-    CELEBRATION_CARD_CONFIG.reduce((acc, card) => {
-      acc[card.key] = new Animated.Value(0);
-      return acc;
-    }, {})
-  ).current;
   const { refreshTrigger, triggerRefresh } = useContext(BikeContext);
   const activityCardBackground = activityCardPress.interpolate({
     inputRange: [0, 1],
@@ -180,9 +134,9 @@ export default function HomeScreen() {
       let isFocused = true;
       let resetTimeout;
       const refreshHome = async () => {
-        await checkWeekReset();
-        await loadData();
-        await loadProfile();
+        const weekStateReady = await checkWeekReset();
+        setWeekStateLoaded(weekStateReady);
+        await Promise.all([loadData(), loadProfile()]);
       };
 
       const scheduleNextWeekReset = () => {
@@ -209,23 +163,11 @@ export default function HomeScreen() {
   }, []);
 
   useEffect(() => {
-    calculateWeeklyStats(records);
-  }, [weeklyGoalsByType]);
-
-  useEffect(() => {
-    const listeners = CELEBRATION_CARD_CONFIG.map(({ key }) =>
-      cardProgressAnims[key].addListener(({ value }) => {
-        const nextPercent = Math.min(100, Math.round(value * 100));
-        setCelebrationPercents((prev) => (prev[key] === nextPercent ? prev : { ...prev, [key]: nextPercent }));
-      })
-    );
-
-    return () => {
-      CELEBRATION_CARD_CONFIG.forEach((_, index) => {
-        cardProgressAnims[CELEBRATION_CARD_CONFIG[index].key].removeListener(listeners[index]);
-      });
-    };
-  }, [cardProgressAnims]);
+    if (!recordsLoaded || !weeklyGoalsLoaded || !weekStateLoaded) return;
+    calculateWeeklyStats(records).catch((error) => {
+      console.error('Error calculating weekly stats:', error);
+    });
+  }, [records, recordsLoaded, weeklyGoalsLoaded, weekStateLoaded, weeklyGoalsByType]);
 
   const getGreetingForHour = (hour) => {
     if (hour >= 5 && hour < 12) return 'Bom dia';
@@ -236,11 +178,11 @@ export default function HomeScreen() {
   const loadWeeklyGoals = async () => {
     try {
       const savedGoals = await AsyncStorage.getItem(WEEKLY_GOALS_KEY);
-      if (!savedGoals) return;
-
-      setWeeklyGoalsByType(normalizeWeeklyGoals(JSON.parse(savedGoals)));
+      setWeeklyGoalsByType(normalizeWeeklyGoals(savedGoals ? JSON.parse(savedGoals) : null));
     } catch (error) {
       console.error('Error loading weekly goals:', error);
+    } finally {
+      setWeeklyGoalsLoaded(true);
     }
   };
 
@@ -250,7 +192,6 @@ export default function HomeScreen() {
       setWeeklyGoalsByType(normalizedGoals);
       await AsyncStorage.setItem(WEEKLY_GOALS_KEY, JSON.stringify(normalizedGoals));
       setShowGoalsSetup(false);
-      await calculateWeeklyStats(records, normalizedGoals, { allowCelebration: true });
       triggerRefresh();
     } catch (error) {
       console.error('Error saving weekly goals:', error);
@@ -272,6 +213,7 @@ export default function HomeScreen() {
     try {
       const lastResetDate = await AsyncStorage.getItem('lastWeekReset');
       const monday = getMondayOfWeek();
+      const currentWeekStart = monday.toISOString();
       
       if (!lastResetDate || new Date(lastResetDate) < monday) {
         if (lastResetDate) {
@@ -289,19 +231,37 @@ export default function HomeScreen() {
         await AsyncStorage.setItem('lastWeekReset', monday.toISOString());
         await AsyncStorage.setItem('goalsCompletedThisWeek:indoor', 'false');
         await AsyncStorage.setItem('goalsCompletedThisWeek:walk', 'false');
+        await AsyncStorage.removeItem('weeklyGoalCelebrationDismissed:indoor');
+        await AsyncStorage.removeItem('weeklyGoalCelebrationDismissed:walk');
         const resetCompletionState = { indoor: false, walk: false };
         goalsCompletedByTypeRef.current = resetCompletionState;
+        goalsCelebrationDismissedByTypeRef.current = resetCompletionState;
       } else {
-        const completedIndoor = await AsyncStorage.getItem('goalsCompletedThisWeek:indoor');
-        const completedWalk = await AsyncStorage.getItem('goalsCompletedThisWeek:walk');
+        const [
+          completedIndoor,
+          completedWalk,
+          dismissedIndoor,
+          dismissedWalk,
+        ] = await Promise.all([
+          AsyncStorage.getItem('goalsCompletedThisWeek:indoor'),
+          AsyncStorage.getItem('goalsCompletedThisWeek:walk'),
+          AsyncStorage.getItem('weeklyGoalCelebrationDismissed:indoor'),
+          AsyncStorage.getItem('weeklyGoalCelebrationDismissed:walk'),
+        ]);
         const completionState = {
           indoor: completedIndoor === 'true',
           walk: completedWalk === 'true',
         };
         goalsCompletedByTypeRef.current = completionState;
+        goalsCelebrationDismissedByTypeRef.current = {
+          indoor: dismissedIndoor === currentWeekStart,
+          walk: dismissedWalk === currentWeekStart,
+        };
       }
+      return true;
     } catch (error) {
       console.error('Error checking week reset:', error);
+      return false;
     }
   };
 
@@ -309,9 +269,9 @@ export default function HomeScreen() {
     try {
       const savedRecords = await listExerciseRecords();
       setRecords(savedRecords);
+      setRecordsLoaded(true);
       const latestActivityType = savedRecords[0]?.activityType;
       setActiveTracker(latestActivityType === 'walk' ? 'walk' : 'indoor');
-      await calculateWeeklyStats(savedRecords);
     } catch (error) {
       console.error('Error loading data:', error);
     }
@@ -328,18 +288,6 @@ export default function HomeScreen() {
 
   const profileInitials = `${profile?.firstName?.trim()?.[0] || ''}${profile?.lastName?.trim()?.[0] || ''}`.toUpperCase() || 'BT';
 
-  const areGoalsCompletedForType = (type, stats, goalsByType = weeklyGoalsByType) => {
-    const goals = goalsByType[type];
-    return (
-      parseDecimalValue(stats.totalDistance) >= parseDecimalValue(goals.distance) &&
-      parseDecimalValue(stats.totalTime) >= parseDecimalValue(goals.time) &&
-      parseDecimalValue(stats.totalCalories) >= parseDecimalValue(goals.calories) &&
-      (type !== 'walk' || parseDecimalValue(goals.runningTime) <= 0 ||
-        parseDecimalValue(stats.totalRunningTime) >= parseDecimalValue(goals.runningTime)) &&
-      (type !== 'walk' || parseStepsValue(stats.totalSteps) >= parseStepsValue(goals.steps || 0))
-    );
-  };
-
   const syncGoalCompletionState = async (
     type,
     isCompletedNow,
@@ -348,18 +296,29 @@ export default function HomeScreen() {
     options = { allowCelebration: true }
   ) => {
     const wasCompleted = goalsCompletedByTypeRef.current[type];
-    if (isCompletedNow === wasCompleted) return;
+    if (isCompletedNow !== wasCompleted) {
+      goalsCompletedByTypeRef.current = {
+        ...goalsCompletedByTypeRef.current,
+        [type]: isCompletedNow,
+      };
+      try {
+        await AsyncStorage.setItem(`goalsCompletedThisWeek:${type}`, isCompletedNow ? 'true' : 'false');
+      } catch (error) {
+        console.error(`Error saving ${type} weekly goal completion state:`, error);
+      }
+    }
 
-    const nextCompletionState = {
-      ...goalsCompletedByTypeRef.current,
-      [type]: isCompletedNow,
-    };
-    goalsCompletedByTypeRef.current = nextCompletionState;
-    await AsyncStorage.setItem(`goalsCompletedThisWeek:${type}`, isCompletedNow ? 'true' : 'false');
+    if (!isCompletedNow || !options.allowCelebration) return;
 
-    if (isCompletedNow && !wasCompleted && options.allowCelebration) {
-      const weekStart = getMondayOfWeek();
-      const weekEnd = getNextMondayOfWeek();
+    if (!goalsCelebrationDismissedByTypeRef.current[type]) {
+      setCelebrationType(type);
+      setCelebrationSnapshot({ type, stats, goals: goalsByType[type] });
+      setShowCelebration(true);
+    }
+
+    const weekStart = getMondayOfWeek();
+    const weekEnd = getNextMondayOfWeek();
+    try {
       const savedCompletions = await AsyncStorage.getItem(COMPLETED_WEEKLY_GOALS_KEY);
       const completions = savedCompletions ? JSON.parse(savedCompletions) : [];
       const alreadyRecorded = completions.some(
@@ -380,15 +339,33 @@ export default function HomeScreen() {
           COMPLETED_WEEKLY_GOALS_KEY,
           JSON.stringify([completion, ...completions].slice(0, 52))
         );
-        setShowCelebration(true);
-        setCelebrationType(type);
-        await NotificationService.addGoalCompletedNotification();
       }
-      return;
+    } catch (error) {
+      console.error(`Error saving ${type} weekly goal summary:`, error);
     }
 
-    if (!isCompletedNow && wasCompleted && showCelebration && celebrationType === type) {
-      setShowCelebration(false);
+    if (!wasCompleted) {
+      try {
+        await NotificationService.addGoalCompletedNotification();
+      } catch (error) {
+        console.error('Error creating weekly goal completion notification:', error);
+      }
+    }
+  };
+
+  const dismissCelebration = async () => {
+    const type = celebrationType;
+    const weekStart = getMondayOfWeek().toISOString();
+    goalsCelebrationDismissedByTypeRef.current = {
+      ...goalsCelebrationDismissedByTypeRef.current,
+      [type]: true,
+    };
+    setShowCelebration(false);
+
+    try {
+      await AsyncStorage.setItem(`weeklyGoalCelebrationDismissed:${type}`, weekStart);
+    } catch (error) {
+      console.error('Error saving weekly goal popup dismissal:', error);
     }
   };
 
@@ -397,13 +374,7 @@ export default function HomeScreen() {
     goalsByType = weeklyGoalsByType,
     options = { allowCelebration: true }
   ) => {
-    const monday = getMondayOfWeek();
-    const nextMonday = getNextMondayOfWeek();
-
-    const weeklyRecords = allRecords.filter(record => {
-      const recordDate = new Date(record.date);
-      return recordDate >= monday && recordDate < nextMonday;
-    });
+    const weeklyRecords = getRecordsForCurrentWeek(allRecords);
 
     const byType = {
       indoor: weeklyRecords.filter(r => r.activityType === 'indoor'),
@@ -436,8 +407,16 @@ export default function HomeScreen() {
 
     setWeeklyStatsByType(nextWeeklyStatsByType);
 
-    const indoorCompletedNow = areGoalsCompletedForType('indoor', nextWeeklyStatsByType.indoor, goalsByType);
-    const walkCompletedNow = areGoalsCompletedForType('walk', nextWeeklyStatsByType.walk, goalsByType);
+    const indoorCompletedNow = areWeeklyGoalsComplete(
+      'indoor',
+      nextWeeklyStatsByType.indoor,
+      goalsByType.indoor
+    );
+    const walkCompletedNow = areWeeklyGoalsComplete(
+      'walk',
+      nextWeeklyStatsByType.walk,
+      goalsByType.walk
+    );
 
     await syncGoalCompletionState('indoor', indoorCompletedNow, nextWeeklyStatsByType.indoor, goalsByType, options);
     await syncGoalCompletionState('walk', walkCompletedNow, nextWeeklyStatsByType.walk, goalsByType, options);
@@ -568,100 +547,17 @@ export default function HomeScreen() {
       useNativeDriver: false,
     }).start();
   };
-  const celebrationStats = weeklyStatsByType[celebrationType];
-  const celebrationGoals = weeklyGoalsByType[celebrationType];
-  const goalMetricCards = useMemo(
-    () =>
-      CELEBRATION_CARD_CONFIG.map((card) => {
-        if (card.key === 'time') {
-          return {
-            ...card,
-            value: `${celebrationStats.totalTime} min`,
-            target: `${celebrationGoals.time} min`,
-            progress: getProgressPercentage(celebrationStats.totalTime, celebrationGoals.time),
-          };
-        }
-        if (card.key === 'calories') {
-          return {
-            ...card,
-            value: `${celebrationStats.totalCalories} kcal`,
-            target: `${celebrationGoals.calories} kcal`,
-            progress: getProgressPercentage(celebrationStats.totalCalories, celebrationGoals.calories),
-          };
-        }
-        if (card.key === 'distance') {
-          return {
-            ...card,
-            value: `${celebrationStats.totalDistance} km`,
-            target: `${celebrationGoals.distance} km`,
-            progress: getProgressPercentage(celebrationStats.totalDistance, celebrationGoals.distance),
-          };
-        }
-        return {
-          ...card,
-          value: `${celebrationStats.averageSpeed} km/h`,
-          target: card.targetLabel,
-          progress: parseFloat(celebrationStats.averageSpeed || 0) > 0 ? 100 : 0,
-        };
-      }),
-    [celebrationStats, celebrationGoals]
-  );
-  const celebrationSummary = `Essa semana voce se exercitou por ${celebrationStats.totalTime} minutos, queimou ${celebrationStats.totalCalories} calorias e percorreu ${celebrationStats.totalDistance} km com velocidade media de ${celebrationStats.averageSpeed} km/h.`;
-
-  useEffect(() => {
-    if (!showCelebration) return;
-
-    titleReveal.setValue(0);
-    messageReveal.setValue(0);
-    CELEBRATION_CARD_CONFIG.forEach(({ key }) => {
-      cardRevealAnims[key].setValue(0);
-      cardProgressAnims[key].setValue(0);
-    });
-    setCelebrationPercents(
-      CELEBRATION_CARD_CONFIG.reduce((acc, card) => ({ ...acc, [card.key]: 0 }), {})
-    );
-
-    const sequence = [
-      Animated.timing(titleReveal, {
-        toValue: 1,
-        duration: 380,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }),
-      Animated.timing(messageReveal, {
-        toValue: 1,
-        duration: 380,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }),
-      ...goalMetricCards.map((card) =>
-        Animated.sequence([
-          Animated.timing(cardRevealAnims[card.key], {
-            toValue: 1,
-            duration: 320,
-            easing: Easing.out(Easing.cubic),
-            useNativeDriver: true,
-          }),
-          Animated.timing(cardProgressAnims[card.key], {
-            toValue: card.progress / 100,
-            duration: 900,
-            easing: Easing.out(Easing.cubic),
-            useNativeDriver: false,
-          }),
-        ])
-      ),
-    ];
-
-    Animated.sequence(sequence).start();
-  }, [
-    showCelebration,
-    celebrationType,
-    goalMetricCards,
-    titleReveal,
-    messageReveal,
-    cardRevealAnims,
-    cardProgressAnims,
-  ]);
+  const celebrationStats =
+    celebrationSnapshot?.type === celebrationType
+      ? celebrationSnapshot.stats
+      : weeklyStatsByType[celebrationType];
+  const celebrationGoals =
+    celebrationSnapshot?.type === celebrationType
+      ? celebrationSnapshot.goals
+      : weeklyGoalsByType[celebrationType];
+  const celebrationWeekStart = getMondayOfWeek();
+  const celebrationWeekEnd = getNextMondayOfWeek();
+  celebrationWeekEnd.setDate(celebrationWeekEnd.getDate() - 1);
 
   return (
     <View style={styles.container}>
@@ -699,73 +595,16 @@ export default function HomeScreen() {
       showsVerticalScrollIndicator={false}
     >
 
-      <Modal
+      <WeeklyGoalCelebrationModal
         visible={showCelebration}
-        transparent={true}
-        animationType="fade"
-        onRequestClose={() => setShowCelebration(false)}
-      >
-        <View style={styles.goalModalOverlay}>
-          <View style={styles.goalModalCard}>
-            <ImageBackground
-              source={ACTIVITY_HEADER_IMAGES[celebrationType]}
-              style={styles.goalHeaderImage}
-              imageStyle={styles.goalHeaderImageStyle}
-              resizeMode="cover"
-            />
-
-            <ScrollView
-              style={styles.goalBodyScroll}
-              contentContainerStyle={styles.goalBody}
-              showsVerticalScrollIndicator={false}
-            >
-              <View style={styles.goalBodyHeader}>
-                <Text style={styles.goalSectionTitle}>
-                  Resumo da semana ({getTrackerLabel(celebrationType)})
-                </Text>
-              </View>
-              <View style={styles.goalMetricsGrid}>
-                {goalMetricCards.map((card) => (
-                  <View key={card.key} style={styles.goalMetricCard}>
-                    <View style={styles.goalMetricHeader}>
-                      <Ionicons name={card.icon} size={28} color="#E2E8F0" />
-                      <Text style={styles.goalMetricLabel}>{card.label}</Text>
-                    </View>
-                    <Text style={styles.goalMetricValue}>{card.value}</Text>
-                    <Text style={styles.goalMetricTarget}>Meta: {card.target}</Text>
-                    <View style={styles.goalMetricTrack}>
-                      <View
-                        style={[
-                          styles.goalMetricFill,
-                          { width: `${Math.min(card.progress, 100)}%` },
-                        ]}
-                      />
-                    </View>
-                    <Text style={styles.goalMetricPercent}>{card.progress}%</Text>
-                  </View>
-                ))}
-              </View>
-
-              <View style={styles.goalActions}>
-                <TouchableOpacity
-                  style={styles.goalGhostButton}
-                  onPress={() =>
-                    setCelebrationType((prev) => (prev === 'indoor' ? 'walk' : 'indoor'))
-                  }
-                >
-                  <Text style={styles.goalGhostButtonText}>Trocar tipo</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.goalPrimaryButton}
-                  onPress={() => setShowCelebration(false)}
-                >
-                  <Text style={styles.goalPrimaryButtonText}>Continuar</Text>
-                </TouchableOpacity>
-              </View>
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
+        onDismiss={dismissCelebration}
+        activityType={celebrationType}
+        weekStart={celebrationWeekStart}
+        weekEnd={celebrationWeekEnd}
+        records={records}
+        stats={celebrationStats}
+        goals={celebrationGoals}
+      />
 
       <WeeklyGoalsSetupModal
         visible={showGoalsSetup}
@@ -1591,232 +1430,5 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: '#FFFFFF',
     textAlign: 'center',
-  },
-  modalOverlay: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    textAlign: 'center',
-    
-  },
-  ContainerHandle: {
-    display: 'flex',
-    alignItems: 'center',
-    marginTop: 30,
-  },
-  celebrationCard: {
-    width: width,
-    height: '100%',
-    padding: 30,
-    borderRadius: 24,
-    alignItems: 'center',
-    
-    
-  },
-  
-  celebrationTitle: {
-    fontSize: 32,
-    fontWeight: 'bold',
-    color: '#d61919',
-    paddingTop: 50,
-
-  },
-  celebrationText: {
-    fontSize: 18,
-    color: '#FFFFFF',
-    textAlign: 'center',
-    marginTop: 8,
-    opacity: 0.9,
-  },
-  lottieAnimation: {
-    width: 300,
-    height: 300,
-    alignSelf: 'center',
-  },
-  resultText: {
-    marginBottom: 14,
-    fontSize: 21,
-    color: '#fff',
-    fontWeight: '600',
-  },
-  modalStatsGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    gap: 12,
-    marginBottom: 24,
-  },
-  modalStatCard: {
-    width: (width - 80) / 2,
-    backgroundColor: 'rgba(255, 255, 255, 0.1)',
-    padding: 12,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.2)',
-  },
-  modalStatValue: {
-    fontSize: 24,
-    fontWeight: 'bold',
-    color: '#FFFFFF',
-    marginBottom: 4,
-  },
-  modalStatLabel: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: 'rgba(255, 255, 255, 0.8)',
-  },
-  celebrationButton: {
-    backgroundColor: 'rgba(255, 255, 255, 0.2)',
-    paddingHorizontal: 32,
-    paddingVertical: 14,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#FFFFFF',
-    width: 200
-  },
-  celebrationButtonText: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#FFFFFF',
-    textAlign: 'center',
-  },
-  goalModalOverlay: {
-    flex: 1,
-    justifyContent: 'flex-start',
-    alignItems: 'stretch',
-    backgroundColor: 'rgba(0, 0, 0, 0.82)',
-  },
-  goalModalCard: {
-    flex: 1,
-    width: '100%',
-    borderRadius: 0,
-    backgroundColor: '#17191B',
-    overflow: 'hidden',
-  },
-  goalHeaderImage: {
-    height: 300,
-    justifyContent: 'flex-end',
-  },
-  goalHeaderImageStyle: {
-    borderTopLeftRadius: 0,
-    borderTopRightRadius: 0,
-  },
-  goalBodyHeader: {
-    paddingTop: 5,
-    paddingBottom: 0,
-   
-  },
- 
-  goalBody: {
-    backgroundColor: '#17191B',
-    paddingHorizontal: 14,
-    paddingTop: 14,
-    paddingBottom: 12,
-    gap: 8,
-  },
-  goalBodyScroll: {
-    flex: 1,
-    backgroundColor: '#17191B',
-  },
-  goalSectionTitle: {
-    marginBottom: 4,
-    fontSize: 21,
-    fontWeight: '700',
-    color: '#fff',
-  },
-  goalMetricsGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    rowGap: 14,
-    columnGap: 10,
-  },
-  goalMetricCard: {
-    width: '47%',
-    aspectRatio: 1,
-    borderRadius: 15,
-    backgroundColor: '#202428',
-    paddingVertical: 10,
-    paddingHorizontal: 10,
-    justifyContent: 'space-between',
-    borderStyle: 'solid',
-    borderWidth: 1,
-    borderColor: '#282828d1'
-  },
-  goalMetricHeader: {
-   
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginBottom: 2,
-  },
-  goalMetricLabel: {
-    fontSize: 14,
-    color: '#fff',
-    fontWeight: '600',
-    
-  },
-  goalMetricValue: {
-    fontSize: 16,
-    color: '#ff581b',
-    fontWeight: '800',
-  },
-  goalMetricTarget: {
-    marginTop: 2,
-    fontSize: 12,
-    color: '#94A3B8',
-  },
-  goalMetricTrack: {
-    marginTop: 8,
-    height: 6,
-    borderRadius: 999,
-    backgroundColor: '#272B2F',
-    overflow: 'hidden',
-  },
-  goalMetricFill: {
-    height: '100%',
-    borderRadius: 999,
-    backgroundColor: '#ff581b',
-  },
-  goalMetricPercent: {
-    marginTop: 6,
-    fontSize: 12,
-    color: '#ff581b',
-    fontWeight: '700',
-  },
-  goalActions: {
-    marginTop: 15,
-    flexDirection: 'row',
-    gap: 12,
-  },
-  goalGhostButton: {
-    flex: 1,
-    minHeight: 40,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: '#4e4e4f80',
-    backgroundColor: '#272B2F',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  goalGhostButtonText: {
-    color: '#CBD5E1',
-    fontWeight: '700',
-    fontSize: 14,
-  },
-  goalPrimaryButton: {
-    flex: 1,
-    minHeight: 44,
-    borderRadius: 10,
-    backgroundColor: '#0683cc',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  goalPrimaryButtonText: {
-    color: '#fff',
-    fontWeight: '700',
-    fontSize: 14,
   },
 });

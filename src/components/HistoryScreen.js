@@ -4,6 +4,7 @@ import {
   Text,
   View,
   ScrollView,
+  SectionList,
   TouchableOpacity,
   Alert,
   Modal,
@@ -50,18 +51,23 @@ export default function HistoryScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
   const [records, setRecords] = useState([]);
-  const [filter, setFilter] = useState('all'); 
+  const [filter, setFilter] = useState('week');
+  const [isLoading, setIsLoading] = useState(true);
   const [selectedRecord, setSelectedRecord] = useState(null);
   const [weeklyGoalsByType, setWeeklyGoalsByType] = useState(DEFAULT_WEEKLY_GOALS);
   const [activeHighlight, setActiveHighlight] = useState(null);
   const [headerHeight, setHeaderHeight] = useState(0);
-  const scrollViewRef = useRef(null);
-  const cardPositionsRef = useRef({});
+  const historyListRef = useRef(null);
+  const loadedRefreshTriggerRef = useRef(null);
   const { refreshTrigger } = useContext(BikeContext);
 
   useFocusEffect(
     React.useCallback(() => {
-      loadRecords();
+      if (loadedRefreshTriggerRef.current !== refreshTrigger) {
+        loadRecords().then((loaded) => {
+          if (loaded) loadedRefreshTriggerRef.current = refreshTrigger;
+        });
+      }
       loadWeeklyGoals();
     }, [refreshTrigger])
   );
@@ -81,8 +87,12 @@ export default function HistoryScreen() {
     try {
       const savedRecords = await listExerciseRecords();
       setRecords(savedRecords);
+      return true;
     } catch (error) {
       console.error('Error loading records:', error);
+      return false;
+    } finally {
+      setIsLoading(false);
     }
   };
 
@@ -109,10 +119,16 @@ export default function HistoryScreen() {
     
     if (filter === 'week') {
       const oneWeekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-      return records.filter(r => new Date(r.date) >= oneWeekAgo);
+      return records.filter((record) => {
+        const recordTime = new Date(record.date).getTime();
+        return Number.isFinite(recordTime) && recordTime >= oneWeekAgo.getTime();
+      });
     } else if (filter === 'month') {
       const oneMonthAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-      return records.filter(r => new Date(r.date) >= oneMonthAgo);
+      return records.filter((record) => {
+        const recordTime = new Date(record.date).getTime();
+        return Number.isFinite(recordTime) && recordTime >= oneMonthAgo.getTime();
+      });
     }
     
     return records;
@@ -263,6 +279,15 @@ export default function HistoryScreen() {
 
     return Array.from(groupsByDay.values());
   }, [filteredRecords]);
+  const historySections = useMemo(
+    () =>
+      groupedRecords.map((group) => ({
+        key: group.key,
+        title: group.label,
+        data: group.records,
+      })),
+    [groupedRecords]
+  );
   const highlightRecordIds = useMemo(() => {
     if (!activeHighlight?.date) return new Set();
     return filteredRecords
@@ -278,11 +303,158 @@ export default function HistoryScreen() {
   useEffect(() => {
     if (!highlightRecordIds.size) return;
     const firstMatchId = highlightRecordIds.values().next().value;
-    const y = cardPositionsRef.current[firstMatchId];
-    if (typeof y === 'number' && scrollViewRef.current) {
-      scrollViewRef.current.scrollTo({ y: Math.max(y - 24, 0), animated: true });
-    }
-  }, [highlightRecordIds]);
+    const sectionIndex = historySections.findIndex((section) =>
+      section.data.some((record) => record.id === firstMatchId)
+    );
+    if (sectionIndex < 0) return;
+
+    const itemIndex = historySections[sectionIndex].data.findIndex(
+      (record) => record.id === firstMatchId
+    );
+    historyListRef.current?.scrollToLocation({
+      sectionIndex,
+      itemIndex,
+      viewOffset: 24,
+      animated: true,
+    });
+  }, [highlightRecordIds, historySections]);
+
+  const renderHistoryHeader = () => (
+    <>
+      <View style={styles.filterSection}>
+        {[
+          { key: 'week', label: '7 dias' },
+          { key: 'month', label: '30 dias' },
+          { key: 'all', label: 'Tudo' },
+        ].map((option) => (
+          <TouchableOpacity
+            key={option.key}
+            style={[styles.filterButton, filter === option.key && styles.filterButtonActive]}
+            onPress={() => setFilter(option.key)}
+          >
+            <Text style={[styles.filterText, filter === option.key && styles.filterTextActive]}>
+              {option.label}
+            </Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+
+      <View style={styles.historySection}>
+        <View style={styles.sectionHeaderRow}>
+          <View>
+            <Text style={styles.sectionEyebrow}>ATIVIDADE</Text>
+            <Text style={styles.sectionTitle}>Sua jornada</Text>
+          </View>
+          <View style={styles.sessionCountBadge}>
+            <Text style={styles.sessionCount}>{filteredRecords.length}</Text>
+            <Text style={styles.sessionCountLabel}>sessões</Text>
+          </View>
+        </View>
+      </View>
+    </>
+  );
+
+  const renderHistoryItem = ({ item: record, index, section }) => {
+    const activity = getActivityStyle(getActivityType(record));
+    const isHighlighted = highlightRecordIds.has(record.id);
+    const isLast = index === section.data.length - 1;
+
+    return (
+      <View style={styles.timelineRow}>
+        <View style={styles.timelineRail}>
+          <View style={[styles.timelineDot, { backgroundColor: activity.accent }]}>
+            <Ionicons name={activity.icon} size={16} color="#07111F" />
+          </View>
+          {!isLast && <View style={styles.timelineLine} />}
+        </View>
+        <TouchableOpacity
+          style={[
+            styles.activityCard,
+            { borderLeftColor: activity.accent },
+            isHighlighted && styles.activityCardHighlighted,
+          ]}
+          onPress={() => setSelectedRecord(record)}
+          activeOpacity={0.86}
+        >
+          <View style={styles.activityCardHeader}>
+            <View style={styles.activityCardTitleWrap}>
+              <Text style={styles.activityCardTitle}>{activity.label}</Text>
+              <Text style={styles.activityCardTime}>{record.displayTime}</Text>
+            </View>
+            <View style={[styles.activityPill, { backgroundColor: activity.soft }]}>
+              <Text style={styles.activityPillText}>Detalhes</Text>
+              <Ionicons name="arrow-forward" size={14} color="#fff" />
+            </View>
+          </View>
+          <View style={styles.activityMetricRow}>
+            <View style={styles.activityMetric}>
+              <Text style={styles.activityMetricValue}>{formatMetricDisplayValue(getMetricNumericValue(record, 'distance'), 'km')}</Text>
+              <Text style={styles.activityMetricLabel}>distância</Text>
+            </View>
+            <View style={styles.activityMetric}>
+              <Text style={styles.activityMetricValue}>{formatMetricDisplayValue(getMetricNumericValue(record, 'time'), 'min')}</Text>
+              <Text style={styles.activityMetricLabel}>tempo</Text>
+            </View>
+            <View style={styles.activityMetric}>
+              <Text style={styles.activityMetricValue}>{formatMetricDisplayValue(getMetricNumericValue(record, 'calories'), 'kcal')}</Text>
+              <Text style={styles.activityMetricLabel}>Calorias</Text>
+            </View>
+            {getActivityType(record) === 'walk' && record.steps ? (
+              <View style={styles.activityMetric}>
+                <Text style={styles.activityMetricValue}>{getMetricNumericValue(record, 'steps').toLocaleString('pt-BR')}</Text>
+                <Text style={styles.activityMetricLabel}>passos</Text>
+              </View>
+            ) : null}
+            {getActivityType(record) === 'walk' && record.runningTime !== undefined && record.runningTime !== '' ? (
+              <View style={styles.activityMetric}>
+                <Text style={styles.activityMetricValue}>{formatMetricDisplayValue(getMetricNumericValue(record, 'runningTime'), 'min')}</Text>
+                <Text style={styles.activityMetricLabel}>corrida</Text>
+              </View>
+            ) : null}
+          </View>
+        </TouchableOpacity>
+      </View>
+    );
+  };
+
+  const renderLoadingSkeleton = () => (
+    <View style={styles.timelineContainer}>
+      {[0, 1, 2].map((item) => (
+        <View style={styles.skeletonRow} key={item}>
+          <View style={styles.skeletonRail}>
+            <View style={styles.skeletonDot} />
+            {item < 2 && <View style={styles.skeletonLine} />}
+          </View>
+          <View style={styles.skeletonCard}>
+            <View style={styles.skeletonCardHeader}>
+              <View style={styles.skeletonTitle} />
+              <View style={styles.skeletonPill} />
+            </View>
+            <View style={styles.skeletonMetrics}>
+              <View style={styles.skeletonMetric} />
+              <View style={styles.skeletonMetric} />
+              <View style={styles.skeletonMetric} />
+            </View>
+          </View>
+        </View>
+      ))}
+    </View>
+  );
+
+  const renderEmptyState = () => (
+    <View style={styles.emptyState}>
+      <View style={styles.emptyIconWrap}>
+        <Ionicons name="footsteps-outline" size={28} color="#38BDF8" />
+      </View>
+      <Text style={styles.emptyText}>Nada por aqui ainda</Text>
+      <Text style={styles.emptySubtext}>Registre um exercício e acompanhe sua evolução nesta linha do tempo.</Text>
+    </View>
+  );
+
+  const renderEmptyList = () => {
+    if (isLoading) return renderLoadingSkeleton();
+    return renderEmptyState();
+  };
 
   return (
     <View style={styles.container}>
@@ -291,136 +463,36 @@ export default function HistoryScreen() {
         onLayout={(event) => setHeaderHeight(event.nativeEvent.layout.height)}
       >
         <Text style={styles.headerTitle}>Histórico</Text>
-        <Text style={styles.headerSubtitle}>Todas as suas sessões</Text>
+        <Text style={styles.headerSubtitle}>
+          {filter === 'week' ? 'Últimos 7 dias' : filter === 'month' ? 'Últimos 30 dias' : 'Todas as suas sessões'}
+        </Text>
       </View>
-      <ScrollView
-        ref={scrollViewRef}
+      <SectionList
+        ref={historyListRef}
+        sections={historySections}
+        keyExtractor={(record) => String(record.id)}
+        renderItem={renderHistoryItem}
+        renderSectionHeader={({ section }) => (
+          <Text style={styles.dateGroupLabel}>{section.title}</Text>
+        )}
+        renderSectionFooter={() => <View style={styles.timelineGroupFooter} />}
+        ListHeaderComponent={renderHistoryHeader}
+        ListEmptyComponent={renderEmptyList}
+        onScrollToIndexFailed={({ averageItemLength, index }) => {
+          historyListRef.current?.getScrollResponder()?.scrollTo({
+            y: averageItemLength * index,
+            animated: true,
+          });
+        }}
         style={styles.scrollView}
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingTop: headerHeight + 24 },
+          { paddingTop: headerHeight + 24, paddingBottom: 111 },
         ]}
         showsVerticalScrollIndicator={false}
-      >
-
-        <View style={styles.filterSection}>
-          {[
-            { key: 'week', label: '7 dias' },
-            { key: 'month', label: '30 dias' },
-            { key: 'all', label: 'Tudo' },
-          ].map((option) => (
-            <TouchableOpacity
-              key={option.key}
-              style={[styles.filterButton, filter === option.key && styles.filterButtonActive]}
-              onPress={() => setFilter(option.key)}
-            >
-              <Text style={[styles.filterText, filter === option.key && styles.filterTextActive]}>
-                {option.label}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-
-        <View style={styles.historySection}>
-          <View style={styles.sectionHeaderRow}>
-            <View>
-              <Text style={styles.sectionEyebrow}>ATIVIDADE</Text>
-              <Text style={styles.sectionTitle}>Sua jornada</Text>
-            </View>
-            <View style={styles.sessionCountBadge}>
-              <Text style={styles.sessionCount}>{filteredRecords.length}</Text>
-              <Text style={styles.sessionCountLabel}>sessões</Text>
-            </View>
-          </View>
-
-          {filteredRecords.length === 0 ? (
-            <View style={styles.emptyState}>
-              <View style={styles.emptyIconWrap}>
-                <Ionicons name="footsteps-outline" size={28} color="#38BDF8" />
-              </View>
-              <Text style={styles.emptyText}>Nada por aqui ainda</Text>
-              <Text style={styles.emptySubtext}>Registre um exercício e acompanhe sua evolução nesta linha do tempo.</Text>
-            </View>
-          ) : (
-            <View style={styles.timelineContainer}>
-              {groupedRecords.map((group) => (
-                <View key={group.key} style={styles.timelineGroup}>
-                  <Text style={styles.dateGroupLabel}>{group.label}</Text>
-                  {group.records.map((record, index) => {
-                    const activity = getActivityStyle(getActivityType(record));
-                    const isHighlighted = highlightRecordIds.has(record.id);
-                    const isLast = index === group.records.length - 1;
-
-                    return (
-                      <View
-                        key={record.id}
-                        onLayout={(event) => {
-                          cardPositionsRef.current[record.id] = event.nativeEvent.layout.y;
-                        }}
-                        style={styles.timelineRow}
-                      >
-                        <View style={styles.timelineRail}>
-                          <View style={[styles.timelineDot, { backgroundColor: activity.accent }]}>
-                            <Ionicons name={activity.icon} size={16} color="#07111F" />
-                          </View>
-                          {!isLast && <View style={styles.timelineLine} />}
-                        </View>
-                        <TouchableOpacity
-                          style={[
-                            styles.activityCard,
-                            { borderLeftColor: activity.accent },
-                            isHighlighted && styles.activityCardHighlighted,
-                          ]}
-                          onPress={() => setSelectedRecord(record)}
-                          activeOpacity={0.86}
-                        >
-                          <View style={styles.activityCardHeader}>
-                            <View style={styles.activityCardTitleWrap}>
-                              <Text style={styles.activityCardTitle}>{activity.label}</Text>
-                              <Text style={styles.activityCardTime}>{record.displayTime}</Text>
-                            </View>
-                            <View style={[styles.activityPill, { backgroundColor: activity.soft }]}>
-                              <Text style={[styles.activityPillText]}>Detalhes</Text>
-                              <Ionicons name="arrow-forward" size={14} color={"#fff"} />
-                            </View>
-                          </View>
-                          <View style={styles.activityMetricRow}>
-                            <View style={styles.activityMetric}>
-                              <Text style={styles.activityMetricValue}>{formatMetricDisplayValue(getMetricNumericValue(record, 'distance'), 'km')}</Text>
-                              <Text style={styles.activityMetricLabel}>distância</Text>
-                            </View>
-                            <View style={styles.activityMetric}>
-                              <Text style={styles.activityMetricValue}>{formatMetricDisplayValue(getMetricNumericValue(record, 'time'), 'min')}</Text>
-                              <Text style={styles.activityMetricLabel}>tempo</Text>
-                            </View>
-                            <View style={styles.activityMetric}>
-                              <Text style={styles.activityMetricValue}>{formatMetricDisplayValue(getMetricNumericValue(record, 'calories'), 'kcal')}</Text>
-                              <Text style={styles.activityMetricLabel}>Calorias</Text>
-                            </View>
-                            {getActivityType(record) === 'walk' && record.steps ? (
-                              <View style={styles.activityMetric}>
-                                <Text style={styles.activityMetricValue}>{getMetricNumericValue(record, 'steps').toLocaleString('pt-BR')}</Text>
-                                <Text style={styles.activityMetricLabel}>passos</Text>
-                              </View>
-                            ) : null}
-                            {getActivityType(record) === 'walk' && record.runningTime !== undefined && record.runningTime !== '' ? (
-                              <View style={styles.activityMetric}>
-                                <Text style={styles.activityMetricValue}>{formatMetricDisplayValue(getMetricNumericValue(record, 'runningTime'), 'min')}</Text>
-                                <Text style={styles.activityMetricLabel}>corrida</Text>
-                              </View>
-                            ) : null}
-                          </View>
-                        </TouchableOpacity>
-                      </View>
-                    );
-                  })}
-                </View>
-              ))}
-            </View>
-          )}
-        </View>
-
-        <Modal
+        stickySectionHeadersEnabled={false}
+      />
+      <Modal
           visible={!!selectedRecord}
           animationType="slide"
           transparent={false}
@@ -541,10 +613,7 @@ export default function HistoryScreen() {
               )}
             </View>
           </View>
-        </Modal>
-
-        <View style={{ height: 40 }} />
-      </ScrollView>
+      </Modal>
     </View>
   );
 }
@@ -651,8 +720,8 @@ const styles = StyleSheet.create({
   timelineContainer: {
     paddingLeft: 2,
   },
-  timelineGroup: {
-    marginBottom: 22,
+  timelineGroupFooter: {
+    height: 6,
   },
   dateGroupLabel: {
     color: '#CBD5E1',
@@ -665,6 +734,66 @@ const styles = StyleSheet.create({
   timelineRow: {
     flexDirection: 'row',
     minHeight: 142,
+  },
+  skeletonRow: {
+    flexDirection: 'row',
+    minHeight: 142,
+  },
+  skeletonRail: {
+    width: 40,
+    alignItems: 'center',
+    position: 'relative',
+  },
+  skeletonDot: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: '#30363B',
+  },
+  skeletonLine: {
+    position: 'absolute',
+    top: 34,
+    bottom: 0,
+    width: 1,
+    backgroundColor: '#272B2F',
+  },
+  skeletonCard: {
+    flex: 1,
+    minHeight: 126,
+    marginLeft: 10,
+    marginBottom: 16,
+    padding: 15,
+    borderRadius: 16,
+    backgroundColor: '#272B2F',
+    borderWidth: 1,
+    borderColor: '#1E293B',
+  },
+  skeletonCardHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginBottom: 23,
+  },
+  skeletonTitle: {
+    width: '42%',
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: '#3A4147',
+  },
+  skeletonPill: {
+    width: 68,
+    height: 25,
+    borderRadius: 8,
+    backgroundColor: '#3A4147',
+  },
+  skeletonMetrics: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  skeletonMetric: {
+    width: '27%',
+    height: 30,
+    borderRadius: 6,
+    backgroundColor: '#3A4147',
   },
   timelineRail: {
     width: 40,

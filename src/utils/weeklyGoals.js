@@ -56,3 +56,40 @@ export const getNextMondayOfWeek = (dateValue = new Date()) => {
   nextMonday.setDate(nextMonday.getDate() + 7);
   return nextMonday;
 };
+
+export const getRecordsForCurrentWeek = (records, dateValue = new Date()) => {
+  const weekStart = getMondayOfWeek(dateValue).getTime();
+  const weekEnd = getNextMondayOfWeek(dateValue).getTime();
+
+  return records.filter((record) => {
+    const recordTime = new Date(record.date).getTime();
+    return Number.isFinite(recordTime) && recordTime >= weekStart && recordTime < weekEnd;
+  });
+};
+
+const getGoalNumber = (value) => {
+  const parsed = Number(String(value ?? 0).trim().replace(',', '.'));
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+export const areWeeklyGoalsComplete = (type, stats, goals) => {
+  const requiredMetrics = [
+    ['totalDistance', 'distance'],
+    ['totalTime', 'time'],
+    ['totalCalories', 'calories'],
+  ];
+
+  if (type === 'walk') {
+    if (getGoalNumber(goals.runningTime) > 0) {
+      requiredMetrics.push(['totalRunningTime', 'runningTime']);
+    }
+    if (normalizeStepsGoal(goals.steps) > 0) {
+      requiredMetrics.push(['totalSteps', 'steps']);
+    }
+  }
+
+  const activeGoals = requiredMetrics.filter(([, goalKey]) => getGoalNumber(goals[goalKey]) > 0);
+  return activeGoals.length > 0 && activeGoals.every(([statKey, goalKey]) =>
+    getGoalNumber(stats[statKey]) >= getGoalNumber(goals[goalKey])
+  );
+};

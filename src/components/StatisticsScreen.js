@@ -1,16 +1,13 @@
-﻿import React, { useState, useContext, useMemo } from 'react';
+import React, { useState, useContext, useMemo, useRef } from 'react';
 import {
   StyleSheet,
   Text,
   View,
   ScrollView,
   Modal,
-  Dimensions,
   TouchableOpacity,
 } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
-import { LineChart as GiftedLineChart } from 'react-native-gifted-charts';
-import { LineChart } from 'react-native-chart-kit';
 import { BikeContext } from '../context/BikeContext';
 import { listExerciseRecords } from '../utils/exerciseStorage';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -22,7 +19,6 @@ const ACTIVITY_COLORS = {
   indoor: '#F97316',
   walk: '#7DD3FC',
 };
-const SCREEN_WIDTH = Dimensions.get('window').width;
 const WEEKDAY_LABELS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 const hexToRgba = (hex, alpha) => {
   const normalized = hex.replace('#', '');
@@ -38,6 +34,13 @@ const WEEKLY_TREND_METRICS = [
   { key: 'runningTime', label: 'Corrida', unit: 'min', color: '#22D3EE' },
   { key: 'calories', label: 'Calorias', unit: 'kcal', color: '#C95C5C' },
   { key: 'speed', label: 'Velocidade', unit: 'km/h', color: '#624E8C' },
+];
+const MONTHLY_CHART_SERIES = [
+  { key: 'walk', label: 'Caminhada', color: ACTIVITY_COLORS.walk },
+  { key: 'indoor', label: 'Bicicleta', color: ACTIVITY_COLORS.indoor },
+];
+const PERSONAL_BEST_CHART_SERIES = [
+  { key: 'value', label: 'Melhor tempo', color: '#22D3EE' },
 ];
 
 const formatCompactNumber = (value) => {
@@ -57,6 +60,61 @@ const formatMonthlyCalories = (value) => {
   return calories.toLocaleString('pt-BR');
 };
 
+const LightweightBarChart = React.memo(function LightweightBarChart({ points, series, onSelect }) {
+  const maximum = Math.max(
+    1,
+    ...points.flatMap((point) => series.map(({ key }) => Number(point[key]) || 0))
+  );
+
+  return (
+    <View style={styles.lightweightChart}>
+      <View style={styles.lightweightChartPlot}>
+        {points.map((point, index) => (
+          <TouchableOpacity
+            key={`${point.label}-${index}`}
+            style={styles.lightweightChartColumn}
+            onPress={() => onSelect?.(point, index)}
+            activeOpacity={0.75}
+            accessibilityRole={onSelect ? 'button' : undefined}
+            accessibilityLabel={`${point.label}: ${series
+              .map(({ key, label }) => `${label || key} ${point[key] || 0}`)
+              .join(', ')}`}
+          >
+            <View style={styles.lightweightChartBars}>
+              {series.map(({ key, color }) => {
+                const value = Number(point[key]) || 0;
+                const height = value > 0 ? Math.max(3, (value / maximum) * 124) : 2;
+                return (
+                  <View
+                    key={key}
+                    style={[
+                      styles.lightweightChartBar,
+                      { height, backgroundColor: color },
+                    ]}
+                  />
+                );
+              })}
+            </View>
+            <Text numberOfLines={1} style={styles.lightweightChartLabel}>
+              {point.label}
+            </Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+      {series.length > 1 && (
+        <View style={styles.lightweightChartLegend}>
+          {series.map(({ key, label, color }) => (
+            <View key={key} style={styles.lightweightChartLegendItem}>
+              <View style={[styles.lightweightChartLegendDot, { backgroundColor: color }]} />
+              <Text style={styles.lightweightChartLegendText}>{label}</Text>
+            </View>
+          ))}
+        </View>
+      )}
+    </View>
+  );
+});
+
 export default function StatisticsScreen() {
   const router = useRouter();
   const [records, setRecords] = useState([]);
@@ -69,13 +127,19 @@ export default function StatisticsScreen() {
   const [selectedCompletedWeek, setSelectedCompletedWeek] = useState(null);
   const [selectedMonthlyYear, setSelectedMonthlyYear] = useState(null);
   const [selectedMonthlyPoint, setSelectedMonthlyPoint] = useState(null);
+  const [selectedWeeklyPoint, setSelectedWeeklyPoint] = useState(null);
+  const [selectedPersonalBest, setSelectedPersonalBest] = useState(null);
   const [headerHeight, setHeaderHeight] = useState(0);
   const { refreshTrigger } = useContext(BikeContext);
+  const loadedRefreshTriggerRef = useRef(null);
 
   useFocusEffect(
     React.useCallback(() => {
-      loadRecords();
-      loadCompletedWeeks();
+      if (loadedRefreshTriggerRef.current === refreshTrigger) return;
+
+      Promise.all([loadRecords(), loadCompletedWeeks()]).then((results) => {
+        if (results.every(Boolean)) loadedRefreshTriggerRef.current = refreshTrigger;
+      });
     }, [refreshTrigger])
   );
 
@@ -83,8 +147,10 @@ export default function StatisticsScreen() {
     try {
       const savedRecords = await listExerciseRecords();
       setRecords(savedRecords);
+      return true;
     } catch (error) {
       console.error('Error loading records:', error);
+      return false;
     }
   };
 
@@ -93,8 +159,10 @@ export default function StatisticsScreen() {
       const savedWeeks = await AsyncStorage.getItem(COMPLETED_WEEKLY_GOALS_KEY);
       const parsedWeeks = savedWeeks ? JSON.parse(savedWeeks) : [];
       setCompletedWeeks(Array.isArray(parsedWeeks) ? parsedWeeks : []);
+      return true;
     } catch (error) {
       console.error('Error loading completed weeks:', error);
+      return false;
     }
   };
 
@@ -141,12 +209,23 @@ export default function StatisticsScreen() {
     const sourceRecords = filterType === 'all'
       ? records
       : records.filter((record) => getRecordType(record) === filterType);
+    const recordsByDay = new Map();
+
+    sourceRecords.forEach((record) => {
+      const recordDate = new Date(record.date);
+      if (Number.isNaN(recordDate.getTime())) return;
+
+      const dayKey = getDayKey(recordDate);
+      const dayRecords = recordsByDay.get(dayKey) || [];
+      dayRecords.push(record);
+      recordsByDay.set(dayKey, dayRecords);
+    });
 
     return Array.from({ length: 7 }, (_, index) => {
       const date = new Date(start);
       date.setDate(start.getDate() + index);
       const dayKey = getDayKey(date);
-      const dayRecords = sourceRecords.filter((record) => getDayKey(record.date) === dayKey);
+      const dayRecords = recordsByDay.get(dayKey) || [];
       const value = dayRecords.reduce(
         (sum, record) => sum + parseMetricNumber(record[selectedTrendMetric.key]),
         0
@@ -192,6 +271,9 @@ export default function StatisticsScreen() {
     const exerciseCount = weeklyTrendData.reduce((sum, point) => sum + point.exerciseCount, 0);
     return exerciseCount > 0 ? total / exerciseCount : 0;
   }, [weeklyTrendData]);
+  const activeWeeklyPoint = weeklyTrendData.find(
+    (point) => point.label === selectedWeeklyPoint
+  );
 
   const weeklyTrendDescription = `Média de ${selectedTrendMetric.label.toLowerCase()} por exercício`;
   const formatRunningTime = (minutes) =>
@@ -267,6 +349,40 @@ export default function StatisticsScreen() {
       legend: ['Caminhada', 'Bic. Ergométrica'],
     };
   }, [records, activeMonthlyYear]);
+  const monthlyExerciseChartPoints = useMemo(
+    () =>
+      monthlyExerciseChartData.labels.map((label, index) => ({
+        label,
+        walk: monthlyExerciseChartData.datasets[0].data[index],
+        indoor: monthlyExerciseChartData.datasets[1].data[index],
+      })),
+    [monthlyExerciseChartData]
+  );
+  const visibleRunningTimePersonalBests = useMemo(
+    () => runningTimePersonalBests.slice(-12),
+    [runningTimePersonalBests]
+  );
+  const weeklyChartSeries = useMemo(
+    () => [{ key: 'value', color: selectedTrendMetric.color, label: selectedTrendMetric.label }],
+    [selectedTrendMetric]
+  );
+  const handleWeeklyPointSelect = React.useCallback((point) => {
+    setSelectedWeeklyPoint(point.label);
+  }, []);
+  const handleMonthlyPointSelect = React.useCallback((point, index) => {
+    const selectedMonth = new Date(activeMonthlyYear, index, 1);
+    setSelectedMonthlyPoint({
+      label: selectedMonth.toLocaleDateString('pt-BR', {
+        month: 'long',
+        year: 'numeric',
+      }),
+      walk: point.walk,
+      indoor: point.indoor,
+    });
+  }, [activeMonthlyYear]);
+  const handlePersonalBestSelect = React.useCallback((point) => {
+    setSelectedPersonalBest(point);
+  }, []);
 
   const formatWeeklyTrendValue = (value, metric) => {
     const numeric = parseMetricNumber(value);
@@ -274,48 +390,6 @@ export default function StatisticsScreen() {
       return `${(numeric / 1000).toFixed(1).replace('.0', '')}kg`;
     }
     return `${numeric.toFixed(1)} ${metric.unit}`;
-  };
-
-  const getPointerItem = (items, index = 0) => {
-    if (!items) return null;
-    if (Array.isArray(items)) return items[index] || items[0] || null;
-    return items;
-  };
-
-  const renderTooltip =
-    ({
-      unit,
-      showSecondary,
-      primaryLabel = 'Valor',
-      secondaryLabel = 'Caminhada',
-      primaryColor = '#111827',
-      secondaryColor = '#6B7280',
-    }) =>
-    // eslint-disable-next-line react/display-name
-    (items, secondaryItems) => {
-    const primaryItem = getPointerItem(items, 0);
-    const secondaryItem = getPointerItem(secondaryItems, 0);
-    const label = primaryItem?.label || secondaryItem?.label || '';
-
-    return (
-      <View style={styles.tooltipContainer}>
-        <Text style={styles.tooltipTitle}>{label}</Text>
-        <View style={styles.tooltipRow}>
-          <View style={[styles.tooltipDot, { backgroundColor: primaryColor }]} />
-          <Text style={styles.tooltipText}>
-            {primaryLabel}: {primaryItem?.value ?? 0} {unit}
-          </Text>
-        </View>
-        {showSecondary && (
-          <View style={styles.tooltipRow}>
-            <View style={[styles.tooltipDot, { backgroundColor: secondaryColor }]} />
-            <Text style={styles.tooltipText}>
-              {secondaryLabel}: {secondaryItem?.value ?? 0} {unit}
-            </Text>
-          </View>
-        )}
-      </View>
-    );
   };
 
   const getAvailableMonths = (type) => {
@@ -727,39 +801,15 @@ export default function StatisticsScreen() {
                 selectedTrendMetric
               )} nos últimos 7 dias
             </Text>
-            <GiftedLineChart
-              data={weeklyTrendData}
-              curved={false}
-              thickness={3}
-              adjustToWidth
-              spacing={42}
-              initialSpacing={8}
-              endSpacing={8}
-              maxValue={Math.max(...weeklyTrendData.map((point) => point.value), 1) * 1.2}
-              color={selectedTrendMetric.color}
-              yAxisColor="transparent"
-              xAxisColor="#E2E8F0"
-              yAxisThickness={0}
-              xAxisThickness={1}
-              noOfSections={3}
-              hideRules
-              xAxisLabelTextStyle={styles.chartLabel}
-              yAxisTextStyle={styles.chartLabel}
-              pointerConfig={{
-                pointerColor: selectedTrendMetric.color,
-                pointerStripColor: '#CBD5E1',
-                pointerStripWidth: 1,
-                pointerStripUptoDataPoint: true,
-                activatePointersInstantlyOnTouch: true,
-                pointerLabelWidth: 120,
-                pointerLabelHeight: 56,
-                pointerLabelComponent: renderTooltip({
-                  unit: selectedTrendMetric.unit,
-                  showSecondary: false,
-                  primaryLabel: selectedTrendMetric.label,
-                  primaryColor: selectedTrendMetric.color,
-                }),
-              }}
+            {activeWeeklyPoint && (
+              <Text style={styles.chartSelectedValue}>
+                {activeWeeklyPoint.label}: {formatWeeklyTrendValue(activeWeeklyPoint.value, selectedTrendMetric)}
+              </Text>
+            )}
+            <LightweightBarChart
+              points={weeklyTrendData}
+              series={weeklyChartSeries}
+              onSelect={handleWeeklyPointSelect}
             />
             <Text style={styles.trendCaption}>
               {weeklyTrendDescription}: {formatWeeklyTrendValue(weeklyTrendAverage, selectedTrendMetric)}
@@ -966,45 +1016,10 @@ export default function StatisticsScreen() {
                     </View>
                   </View>
                 )}
-                <LineChart
-                  data={monthlyExerciseChartData}
-                  width={SCREEN_WIDTH - 68}
-                  height={230}
-                  fromZero
-                  chartConfig={{
-                    backgroundColor: '#FFFFFF',
-                    backgroundGradientFrom: '#FFFFFF',
-                    backgroundGradientTo: '#FFFFFF',
-                    decimalPlaces: 0,
-                    color: (opacity = 1) => `rgba(15, 23, 42, ${opacity})`,
-                    labelColor: () => '#64748B',
-                    propsForDots: {
-                      r: '4',
-                      strokeWidth: '2',
-                      stroke: '#FFFFFF',
-                    },
-                    propsForBackgroundLines: {
-                      stroke: '#E2E8F0',
-                    },
-                  }}
-                  style={styles.monthlyChart}
-                  yAxisInterval={1}
-                  withInnerLines
-                  withOuterLines={false}
-                  withVerticalLines={false}
-                  formatYLabel={(value) => `${Math.round(Number(value))}`}
-                  onDataPointClick={({ index }) => {
-                    const selectedMonth = new Date(activeMonthlyYear, index, 1);
-
-                    setSelectedMonthlyPoint({
-                      label: selectedMonth.toLocaleDateString('pt-BR', {
-                        month: 'long',
-                        year: 'numeric',
-                      }),
-                      walk: monthlyExerciseChartData.datasets[0].data[index],
-                      indoor: monthlyExerciseChartData.datasets[1].data[index],
-                    });
-                  }}
+                <LightweightBarChart
+                  points={monthlyExerciseChartPoints}
+                  series={MONTHLY_CHART_SERIES}
+                  onSelect={handleMonthlyPointSelect}
                 />
               </View>
             </View>
@@ -1030,39 +1045,15 @@ export default function StatisticsScreen() {
                         runningTimePersonalBests[runningTimePersonalBests.length - 1].value
                       )}
                     </Text>
-                    <GiftedLineChart
-                      data={runningTimePersonalBests}
-                      curved={false}
-                      thickness={3}
-                      adjustToWidth
-                      spacing={42}
-                      initialSpacing={8}
-                      endSpacing={8}
-                      maxValue={Math.max(...runningTimePersonalBests.map((point) => point.value), 1) * 1.15}
-                      color="#22D3EE"
-                      yAxisColor="transparent"
-                      xAxisColor="#E2E8F0"
-                      yAxisThickness={0}
-                      xAxisThickness={1}
-                      noOfSections={3}
-                      hideRules
-                      xAxisLabelTextStyle={styles.chartLabel}
-                      yAxisTextStyle={styles.chartLabel}
-                      pointerConfig={{
-                        pointerColor: '#22D3EE',
-                        pointerStripColor: '#CBD5E1',
-                        pointerStripWidth: 1,
-                        pointerStripUptoDataPoint: true,
-                        activatePointersInstantlyOnTouch: true,
-                        pointerLabelWidth: 120,
-                        pointerLabelHeight: 56,
-                        pointerLabelComponent: renderTooltip({
-                          unit: 'min',
-                          showSecondary: false,
-                          primaryLabel: 'Melhor tempo',
-                          primaryColor: '#22D3EE',
-                        }),
-                      }}
+                    {selectedPersonalBest && (
+                      <Text style={styles.chartSelectedValue}>
+                        {selectedPersonalBest.label}: {formatRunningTime(selectedPersonalBest.value)}
+                      </Text>
+                    )}
+                    <LightweightBarChart
+                      points={visibleRunningTimePersonalBests}
+                      series={PERSONAL_BEST_CHART_SERIES}
+                      onSelect={handlePersonalBestSelect}
                     />
                     <Text style={styles.trendCaption}>
                       {runningTimePersonalBests.length > 1
@@ -1263,51 +1254,6 @@ const styles = StyleSheet.create({
   },
   compareTabTextActive: {
     color: '#000',
-  },
-  chartCard: {
-    marginHorizontal: 24,
-    borderRadius: 16,
-    paddingTop: 16,
-    paddingBottom: 8,
-    paddingHorizontal: 12,
-    backgroundColor: '#FFFFFF',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-  },
-  chartLabel: {
-    fontSize: 10,
-    color: '#64748B',
-  },
-  tooltipContainer: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 10,
-    paddingVertical: 8,
-    paddingHorizontal: 10,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    minWidth: 120,
-  },
-  tooltipTitle: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#0F172A',
-    marginBottom: 6,
-  },
-  tooltipRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginBottom: 4,
-  },
-  tooltipDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
-  tooltipText: {
-    fontSize: 12,
-    color: '#0F172A',
-    fontWeight: '600',
   },
   emptyState: {
     alignItems: 'center',
@@ -1539,9 +1485,77 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
-  monthlyChart: {
-    marginLeft: -8,
-    marginRight: -8,
+  lightweightChart: {
+    paddingHorizontal: 10,
+    paddingTop: 12,
+    paddingBottom: 6,
+  },
+  lightweightChartPlot: {
+    height: 160,
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    borderBottomWidth: 1,
+    borderBottomColor: '#E2E8F0',
+  },
+  lightweightChartColumn: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+  },
+  lightweightChartBars: {
+    width: '100%',
+    height: 136,
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+    gap: 2,
+  },
+  lightweightChartBar: {
+    width: '36%',
+    maxWidth: 14,
+    borderTopLeftRadius: 4,
+    borderTopRightRadius: 4,
+  },
+  lightweightChartLabel: {
+    width: '100%',
+    height: 18,
+    marginTop: 5,
+    color: '#64748B',
+    fontSize: 9,
+    fontWeight: '600',
+    textAlign: 'center',
+    textTransform: 'capitalize',
+  },
+  lightweightChartLegend: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    flexWrap: 'wrap',
+    gap: 14,
+    paddingTop: 11,
+  },
+  lightweightChartLegendItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  lightweightChartLegendDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  lightweightChartLegendText: {
+    color: '#64748B',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  chartSelectedValue: {
+    marginHorizontal: 8,
+    marginTop: 7,
+    color: '#334155',
+    fontSize: 12,
+    fontWeight: '700',
+    textAlign: 'center',
   },
   completedWeekCard: {
     marginHorizontal: 24,
