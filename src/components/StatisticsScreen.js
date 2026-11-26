@@ -12,6 +12,7 @@ import { BikeContext } from '../context/BikeContext';
 import { listExerciseRecords } from '../utils/exerciseStorage';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { COMPLETED_WEEKLY_GOALS_KEY } from '../utils/weeklyGoals';
+import { getTopRunningTimeRankings } from '../utils/runningTimeRankings';
 import Ionicons from '@expo/vector-icons/Ionicons';
 
 
@@ -40,7 +41,7 @@ const MONTHLY_CHART_SERIES = [
   { key: 'indoor', label: 'Bicicleta', color: ACTIVITY_COLORS.indoor },
 ];
 const PERSONAL_BEST_CHART_SERIES = [
-  { key: 'value', label: 'Melhor tempo', color: '#22D3EE' },
+  { key: 'value', label: 'Tempo de corrida', color: '#22D3EE' },
 ];
 
 const formatCompactNumber = (value) => {
@@ -114,6 +115,234 @@ const LightweightBarChart = React.memo(function LightweightBarChart({ points, se
     </View>
   );
 });
+
+function CompletedWeeklyGoalsSection({
+  entries,
+  weekCount,
+  formatWeekRange,
+  formatTotalMinutes,
+  onShowHistory,
+}) {
+  const parseValue = (value) => {
+    if (value === null || value === undefined || value === '') return 0;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+    const parsed = parseFloat(String(value).trim().replace(',', '.').replace(/[^\d.-]/g, ''));
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const formatDistance = (value) =>
+    `${parseValue(value).toLocaleString('pt-BR', {
+      minimumFractionDigits: 1,
+      maximumFractionDigits: 1,
+    })} km`;
+  const formatCalories = (value) =>
+    `${Math.round(parseValue(value)).toLocaleString('pt-BR')} kcal`;
+  const formatGoalMetric = (key, value) => {
+    if (key === 'distance') return formatDistance(value);
+    if (key === 'time') return formatTotalMinutes(parseValue(value));
+    return formatCalories(value);
+  };
+
+  return (
+    <View style={styles.section}>
+      <View style={styles.sectionHeadingRow}>
+        <View>
+          <Text style={styles.sectionEyebrow}>SEMANAS CONCLUÍDAS</Text>
+          <Text style={styles.dashboardSectionTitle}>Metas semanais concluídas</Text>
+        </View>
+      </View>
+
+      {entries.length === 0 ? (
+        <View style={styles.completedGoalsEmpty}>
+          <Ionicons name="ribbon-outline" size={26} color="#C6F432" />
+          <Text style={styles.completedGoalsEmptyText}>
+            Suas metas concluídas vão ficar registradas aqui.
+          </Text>
+        </View>
+      ) : (
+        entries.slice(0, 3).map((entry) => {
+          const metrics = [
+            { key: 'distance', label: 'Distância' },
+            { key: 'time', label: 'Tempo ativo' },
+            { key: 'calories', label: 'Calorias' },
+          ].filter(({ key }) => parseValue(entry.goals?.[key]) > 0);
+          const activityLabel = entry.type === 'walk' ? 'Caminhada' : 'Bicicleta ergométrica';
+
+          return (
+            <View
+              key={entry.id || `${entry.weekStart}-${entry.type}`}
+              style={styles.completedGoalEntry}
+            >
+              <View style={styles.completedGoalEntryHeader}>
+                <View style={styles.completedGoalIcon}>
+                  <Ionicons name="trophy-outline" size={21} color="#17191B" />
+                </View>
+                <View style={styles.completedGoalEntryCopy}>
+                  <Text style={styles.completedGoalActivity}>{activityLabel}</Text>
+                  <Text style={styles.completedGoalWeek}>
+                    {formatWeekRange(entry.weekStart, entry.weekEnd)}
+                  </Text>
+                </View>
+                <Ionicons name="checkmark-circle" size={23} color="#C6F432" />
+              </View>
+
+              <View style={styles.completedGoalMetrics}>
+                {metrics.map(({ key, label }, index) => (
+                  <View
+                    key={key}
+                    style={[
+                      styles.completedGoalMetric,
+                      index < metrics.length - 1 && styles.completedGoalMetricDivider,
+                    ]}
+                  >
+                    <Text style={styles.completedGoalMetricLabel}>{label}</Text>
+                    <Text style={styles.completedGoalMetricValue}>
+                      {formatGoalMetric(key, entry.stats?.[`total${key[0].toUpperCase()}${key.slice(1)}`])}
+                    </Text>
+                    <Text style={styles.completedGoalMetricTarget}>
+                      meta {formatGoalMetric(key, entry.goals?.[key])}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+
+              <View style={styles.completedGoalFooter}>
+                <Ionicons name="fitness-outline" size={15} color="#94A3B8" />
+                <Text style={styles.completedGoalSessions}>
+                  {Number(entry.stats?.sessionsCount) || 0} exercícios na semana
+                </Text>
+                <Text style={styles.completedGoalStatus}>Meta concluída</Text>
+              </View>
+            </View>
+          );
+        })
+      )}
+
+      {weekCount > 0 && (
+        <TouchableOpacity
+          style={styles.completedGoalsMoreButton}
+          onPress={onShowHistory}
+          accessibilityRole="button"
+        >
+          <Text style={styles.completedGoalsMoreText}>
+            Ver histórico de {weekCount} {weekCount === 1 ? 'semana' : 'semanas'}
+          </Text>
+          <Ionicons name="arrow-forward" size={16} color="#C6F432" />
+        </TouchableOpacity>
+      )}
+    </View>
+  );
+}
+
+function CompletedWeekDetail({ week, formatTotalMinutes }) {
+  const formatNumber = (value, fractionDigits = 0) =>
+    Number(value || 0).toLocaleString('pt-BR', {
+      minimumFractionDigits: fractionDigits,
+      maximumFractionDigits: fractionDigits,
+    });
+  const activityLabels = (week.activityTypes || []).map((type) =>
+    type === 'walk' ? 'Caminhada' : 'Bicicleta ergométrica'
+  );
+  const activityLabel = activityLabels.length > 1
+    ? `${activityLabels.slice(0, -1).join(', ')} e ${activityLabels[activityLabels.length - 1]}`
+    : activityLabels[0] || 'Atividades';
+  const metrics = [
+    {
+      key: 'time',
+      label: 'Tempo ativo',
+      value: formatTotalMinutes(week.time),
+      icon: 'time-outline',
+      color: '#62A77C',
+    },
+    {
+      key: 'runningTime',
+      label: 'Tempo de corrida',
+      value: formatTotalMinutes(week.runningTime),
+      icon: 'walk-outline',
+      color: '#7DD3FC',
+    },
+    {
+      key: 'distance',
+      label: 'Distância',
+      value: `${formatNumber(week.distance, 1)} km`,
+      icon: 'map-outline',
+      color: '#668DC4',
+    },
+    {
+      key: 'calories',
+      label: 'Calorias',
+      value: `${formatNumber(week.calories)} kcal`,
+      icon: 'flame-outline',
+      color: '#F87171',
+    },
+    {
+      key: 'steps',
+      label: 'Passos',
+      value: formatNumber(week.steps),
+      icon: 'footsteps-outline',
+      color: '#C6F432',
+    },
+    {
+      key: 'averageSpeed',
+      label: 'Velocidade média',
+      value: `${formatNumber(week.averageSpeed, 1)} km/h`,
+      icon: 'speedometer-outline',
+      color: '#C4B5FD',
+    },
+  ];
+
+  return (
+    <ScrollView
+      contentContainerStyle={styles.completedWeekDetailContent}
+      showsVerticalScrollIndicator={false}
+    >
+      <View style={styles.completedWeekHero}>
+        <View style={styles.completedWeekHeroHeading}>
+          <View style={styles.completedWeekHeroIcon}>
+            <Ionicons name="trophy" size={25} color="#17191B" />
+          </View>
+          <View style={styles.completedWeekHeroCopy}>
+            <Text style={styles.completedWeekHeroTitle}>Semana concluída</Text>
+            <Text style={styles.completedWeekHeroActivity}>{activityLabel}</Text>
+          </View>
+          <Ionicons name="checkmark-circle" size={24} color="#C6F432" />
+        </View>
+        <View style={styles.completedWeekHeroSessions}>
+          <Text style={styles.completedWeekHeroSessionCount}>
+            {formatNumber(week.sessions)}
+          </Text>
+          <Text style={styles.completedWeekHeroSessionLabel}>
+            {week.sessions === 1 ? 'exercício registrado' : 'exercícios registrados'}
+          </Text>
+        </View>
+      </View>
+
+      <Text style={styles.completedWeekDetailHeading}>Seu resumo da semana</Text>
+      <View style={styles.completedWeekDetailGrid}>
+        {metrics.map((metric) => (
+          <View
+            key={metric.key}
+            style={[
+              styles.completedWeekDetailMetric,
+              { borderLeftColor: metric.color },
+            ]}
+          >
+            <View style={[styles.completedWeekDetailMetricIcon, { backgroundColor: `${metric.color}22` }]}>
+              <Ionicons name={metric.icon} size={19} color={metric.color} />
+            </View>
+            <Text style={styles.completedWeekDetailMetricLabel}>{metric.label}</Text>
+            <Text
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              style={styles.completedWeekDetailMetricValue}
+            >
+              {metric.value}
+            </Text>
+          </View>
+        ))}
+      </View>
+    </ScrollView>
+  );
+}
 
 export default function StatisticsScreen() {
   const router = useRouter();
@@ -226,13 +455,16 @@ export default function StatisticsScreen() {
       date.setDate(start.getDate() + index);
       const dayKey = getDayKey(date);
       const dayRecords = recordsByDay.get(dayKey) || [];
-      const value = dayRecords.reduce(
+      const total = dayRecords.reduce(
         (sum, record) => sum + parseMetricNumber(record[selectedTrendMetric.key]),
         0
       );
+      const value = selectedTrendMetric.key === 'speed' && dayRecords.length > 0
+        ? total / dayRecords.length
+        : total;
 
       return {
-        value: Number(value.toFixed(1)),
+        value: selectedTrendMetric.key === 'speed' ? value : Number(value.toFixed(1)),
         exerciseCount: dayRecords.length,
         label: date.toLocaleDateString('pt-BR', { weekday: 'short' }).replace('.', '').slice(0, 3),
       };
@@ -240,37 +472,17 @@ export default function StatisticsScreen() {
   }, [records, filterType, selectedTrendMetric.key]);
 
   const runningTimePersonalBests = useMemo(() => {
-    const runningSessions = records
-      .filter((record) => getRecordType(record) === 'walk')
-      .map((record) => ({
-        id: record.id,
-        value: parseMetricNumber(record.runningTime),
-        date: new Date(record.date),
-      }))
-      .filter(({ value, date }) => value > 0 && !Number.isNaN(date.getTime()))
-      .sort((a, b) => a.date.getTime() - b.date.getTime());
-
-    let bestTime = Infinity;
-    return runningSessions.reduce((personalBests, session) => {
-      if (session.value >= bestTime) return personalBests;
-
-      bestTime = session.value;
-      personalBests.push({
-        value: session.value,
-        label: session.date.toLocaleDateString('pt-BR', {
-          day: '2-digit',
-          month: '2-digit',
-        }),
-      });
-      return personalBests;
-    }, []);
+    return getTopRunningTimeRankings(records);
   }, [records]);
 
   const weeklyTrendAverage = useMemo(() => {
-    const total = weeklyTrendData.reduce((sum, point) => sum + point.value, 0);
     const exerciseCount = weeklyTrendData.reduce((sum, point) => sum + point.exerciseCount, 0);
+    const total = weeklyTrendData.reduce(
+      (sum, point) => sum + point.value * (selectedTrendMetric.key === 'speed' ? point.exerciseCount : 1),
+      0
+    );
     return exerciseCount > 0 ? total / exerciseCount : 0;
-  }, [weeklyTrendData]);
+  }, [weeklyTrendData, selectedTrendMetric.key]);
   const activeWeeklyPoint = weeklyTrendData.find(
     (point) => point.label === selectedWeeklyPoint
   );
@@ -357,10 +569,6 @@ export default function StatisticsScreen() {
         indoor: monthlyExerciseChartData.datasets[1].data[index],
       })),
     [monthlyExerciseChartData]
-  );
-  const visibleRunningTimePersonalBests = useMemo(
-    () => runningTimePersonalBests.slice(-12),
-    [runningTimePersonalBests]
   );
   const weeklyChartSeries = useMemo(
     () => [{ key: 'value', color: selectedTrendMetric.color, label: selectedTrendMetric.label }],
@@ -531,18 +739,39 @@ export default function StatisticsScreen() {
         distance: 0,
         calories: 0,
         steps: 0,
+        averageSpeedTotal: 0,
+        averageSpeedSessions: 0,
+        activityTypes: [],
       };
       current.weekEnd = completion.weekEnd;
-      current.sessions += Number(completion.stats?.sessionsCount) || 0;
+      const sessionCount = Number(completion.stats?.sessionsCount) || 0;
+      current.sessions += sessionCount;
       current.time += parseMetricNumber(completion.stats?.totalTime);
       current.runningTime += parseMetricNumber(completion.stats?.totalRunningTime);
       current.distance += parseMetricNumber(completion.stats?.totalDistance);
       current.calories += parseMetricNumber(completion.stats?.totalCalories);
-      current.steps += Number(completion.stats?.totalSteps) || 0;
+      current.steps += parseMetricNumber(completion.stats?.totalSteps);
+      current.averageSpeedTotal += parseMetricNumber(completion.stats?.averageSpeed) * sessionCount;
+      current.averageSpeedSessions += sessionCount;
+      if (completion.type && !current.activityTypes.includes(completion.type)) {
+        current.activityTypes.push(completion.type);
+      }
       summaries.set(completion.weekStart, current);
     });
-    return Array.from(summaries.values()).sort((a, b) => b.weekStart.localeCompare(a.weekStart));
+    return Array.from(summaries.values())
+      .map((week) => ({
+        ...week,
+        averageSpeed: week.averageSpeedSessions > 0
+          ? week.averageSpeedTotal / week.averageSpeedSessions
+          : 0,
+      }))
+      .sort((a, b) => b.weekStart.localeCompare(a.weekStart));
   }, [completedWeeks]);
+
+  const completedGoalEntries = useMemo(
+    () => [...completedWeeks].sort((a, b) => b.weekStart.localeCompare(a.weekStart)),
+    [completedWeeks]
+  );
 
   const formatCompletedWeekRange = (weekStart, weekEnd) => {
     const formatDate = (value) => new Date(value).toLocaleDateString('pt-BR', {
@@ -643,53 +872,10 @@ export default function StatisticsScreen() {
             </TouchableOpacity>
           </View>
           {selectedCompletedWeek ? (
-            <ScrollView showsVerticalScrollIndicator={false}>
-              <View style={styles.completedWeekMetrics}>
-                <View style={[styles.completedWeekMetric, styles.completedWeekMetricPurple]}>
-                  <Ionicons name="fitness-outline" size={30} color="#FFFFFF" />
-                  <View style={styles.completedWeekMetricCopy}>
-                    <Text style={styles.completedWeekMetricValue}>
-                      {formatCompactNumber(selectedCompletedWeek.sessions)}
-                    </Text>
-                    <Text style={styles.completedWeekMetricLabel}>exercícios</Text>
-                  </View>
-                </View>
-                <View style={[styles.completedWeekMetric, styles.completedWeekMetricGreen]}>
-                  <Ionicons name="time-outline" size={30} color="#FFFFFF" />
-                  <View style={styles.completedWeekMetricCopy}>
-                    <Text style={styles.completedWeekMetricValue}>
-                      {formatTotalMinutes(selectedCompletedWeek.time)}
-                    </Text>
-                    <Text style={styles.completedWeekMetricLabel}>tempo ativo</Text>
-                  </View>
-                </View>
-                <View style={[styles.completedWeekMetric, styles.completedWeekMetricBlue]}>
-                  <Ionicons name="walk-outline" size={30} color="#FFFFFF" />
-                  <View style={styles.completedWeekMetricCopy}>
-                    <Text style={styles.completedWeekMetricValue}>
-                      {formatTotalMinutes(selectedCompletedWeek.runningTime)}
-                    </Text>
-                    <Text style={styles.completedWeekMetricLabel}>tempo de corrida</Text>
-                  </View>
-                </View>
-                <View style={[styles.completedWeekMetric, styles.completedWeekMetricBlue]}>
-                  <Ionicons name="map-outline" size={30} color="#FFFFFF" />
-                  <View style={styles.completedWeekMetricCopy}>
-                    <Text style={styles.completedWeekMetricValue}>{formatTotalDistance(selectedCompletedWeek.distance)}</Text>
-                    <Text style={styles.completedWeekMetricLabel}>distância</Text>
-                  </View>
-                </View>
-                <View style={[styles.completedWeekMetric, styles.completedWeekMetricRed]}>
-                  <Ionicons name="flame-outline" size={30} color="#FFFFFF" />
-                  <View style={styles.completedWeekMetricCopy}>
-                    <Text style={styles.completedWeekMetricValue}>
-                      {formatTotalCalories(selectedCompletedWeek.calories)}
-                    </Text>
-                    <Text style={styles.completedWeekMetricLabel}>calorias</Text>
-                  </View>
-                </View>
-              </View>
-            </ScrollView>
+            <CompletedWeekDetail
+              week={selectedCompletedWeek}
+              formatTotalMinutes={formatTotalMinutes}
+            />
           ) : (
             <ScrollView
               contentContainerStyle={styles.completedWeekList}
@@ -797,9 +983,11 @@ export default function StatisticsScreen() {
           <View style={styles.trendCard}>
             <Text style={styles.trendSummary}>
               {formatWeeklyTrendValue(
-                weeklyTrendData.reduce((sum, point) => sum + point.value, 0),
+                selectedTrendMetric.key === 'speed'
+                  ? weeklyTrendAverage
+                  : weeklyTrendData.reduce((sum, point) => sum + point.value, 0),
                 selectedTrendMetric
-              )} nos últimos 7 dias
+              )}{selectedTrendMetric.key === 'speed' ? ' de média' : ''} nos últimos 7 dias
             </Text>
             {activeWeeklyPoint && (
               <Text style={styles.chartSelectedValue}>
@@ -1041,8 +1229,8 @@ export default function StatisticsScreen() {
                 ) : (
                   <>
                     <Text style={styles.trendSummary}>
-                      Melhor tempo: {formatRunningTime(
-                        runningTimePersonalBests[runningTimePersonalBests.length - 1].value
+                      Maior tempo: {formatRunningTime(
+                        runningTimePersonalBests[0].value
                       )}
                     </Text>
                     {selectedPersonalBest && (
@@ -1051,54 +1239,25 @@ export default function StatisticsScreen() {
                       </Text>
                     )}
                     <LightweightBarChart
-                      points={visibleRunningTimePersonalBests}
+                      points={runningTimePersonalBests}
                       series={PERSONAL_BEST_CHART_SERIES}
                       onSelect={handlePersonalBestSelect}
                     />
                     <Text style={styles.trendCaption}>
-                      {runningTimePersonalBests.length > 1
-                        ? `${formatRunningTime(
-                          runningTimePersonalBests[0].value
-                          - runningTimePersonalBests[runningTimePersonalBests.length - 1].value
-                        )} de melhora em ${runningTimePersonalBests.length} recordes pessoais`
-                        : 'Seus melhores tempos de corrida'}
+                      Top 10 tempos de corrida, do maior ao menor
                     </Text>
                   </>
                 )}
               </View>
             </View>
 
-            {completedWeekSummaries.length > 0 && (
-              <View style={styles.section}>
-                <View style={styles.sectionHeadingRow}>
-                  <View>
-                    <Text style={styles.sectionEyebrow}>SEMANAS CONCLUÍDAS</Text>
-                    <Text style={styles.dashboardSectionTitle}>Metas semanais concluídas</Text>
-                  </View>
-                </View>
-                <TouchableOpacity
-                  style={styles.completedWeekCard}
-                  onPress={() => setShowCompletedWeeks(true)}
-                >
-                  <View style={styles.completedWeekCardTop}>
-                    <Text style={styles.completedWeekCardEyebrow}>HISTÓRICO DE METAS</Text>
-                    <Ionicons name="chevron-forward" size={20} color="#FFFFFF" />
-                  </View>
-                  <View style={styles.completedWeekCardContent}>
-                    <View style={styles.completedWeekCardCopy}>
-                      <Text style={styles.completedWeekCardDate}>Metas semanais concluídas</Text>
-                      <Text style={styles.completedWeekCardValue}>
-                        {completedWeekSummaries.length} {completedWeekSummaries.length === 1 ? 'semana' : 'semanas'}
-                      </Text>
-                      <Text style={styles.completedWeekCardHint}>Toque para ver o histórico</Text>
-                    </View>
-                    <View style={styles.completedWeekCardIcon}>
-                      <Ionicons name="checkmark-circle-outline" size={42} color="#FFFFFF" />
-                    </View>
-                  </View>
-                </TouchableOpacity>
-              </View>
-            )}
+            <CompletedWeeklyGoalsSection
+              entries={completedGoalEntries}
+              weekCount={completedWeekSummaries.length}
+              formatWeekRange={formatCompletedWeekRange}
+              formatTotalMinutes={formatTotalMinutes}
+              onShowHistory={() => setShowCompletedWeeks(true)}
+            />
 
       </ScrollView>
     </View>
@@ -1557,59 +1716,132 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     textAlign: 'center',
   },
-  completedWeekCard: {
+  completedGoalEntry: {
     marginHorizontal: 24,
-    minHeight: 148,
-    padding: 16,
-    borderRadius: 18,
-    backgroundColor: '#624E8C',
-  },
-  completedWeekCardTop: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
     marginBottom: 12,
+    paddingHorizontal: 15,
+    paddingVertical: 14,
+    borderRadius: 18,
+    backgroundColor: '#22272B',
+    borderWidth: 1,
+    borderColor: '#3A4248',
+    borderLeftWidth: 3,
+    borderLeftColor: '#C6F432',
   },
-  completedWeekCardContent: {
-    flex: 1,
+  completedGoalEntryHeader: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 11,
   },
-  completedWeekCardCopy: {
-    flex: 1,
-  },
-  completedWeekCardIcon: {
-    width: 58,
-    height: 58,
-    borderRadius: 29,
+  completedGoalIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 13,
     alignItems: 'center',
     justifyContent: 'center',
-    marginLeft: 14,
-    backgroundColor: 'rgba(255, 255, 255, 0.18)',
+    backgroundColor: '#C6F432',
   },
-  completedWeekCardEyebrow: {
-    color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: '900',
-    letterSpacing: 1,
+  completedGoalEntryCopy: {
+    flex: 1,
   },
-  completedWeekCardDate: {
-    color: '#D1D5DB',
-    fontSize: 19,
+  completedGoalActivity: {
+    color: '#F8FAFC',
+    fontSize: 15,
     fontWeight: '800',
+  },
+  completedGoalWeek: {
+    color: '#A8B1B8',
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 3,
     textTransform: 'capitalize',
   },
-  completedWeekCardValue: {
-    color: '#fff',
-    fontSize: 27,
-    fontWeight: '900',
-    marginTop: 8,
+  completedGoalMetrics: {
+    flexDirection: 'row',
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: '#394147',
   },
-  completedWeekCardHint: {
-    color: '#D1D5DB',
+  completedGoalMetric: {
+    flex: 1,
+    minWidth: 0,
+    paddingHorizontal: 7,
+  },
+  completedGoalMetricDivider: {
+    borderRightWidth: 1,
+    borderRightColor: '#394147',
+  },
+  completedGoalMetricLabel: {
+    color: '#A8B1B8',
+    fontSize: 10,
+    fontWeight: '700',
+    marginBottom: 5,
+  },
+  completedGoalMetricValue: {
+    color: '#F8FAFC',
     fontSize: 14,
+    fontWeight: '800',
+  },
+  completedGoalMetricTarget: {
+    color: '#78848D',
+    fontSize: 10,
     fontWeight: '600',
-    marginTop: 5,
+    marginTop: 3,
+  },
+  completedGoalFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 12,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#394147',
+    gap: 6,
+  },
+  completedGoalSessions: {
+    color: '#A8B1B8',
+    fontSize: 11,
+    fontWeight: '600',
+    flex: 1,
+  },
+  completedGoalStatus: {
+    color: '#C6F432',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  completedGoalsMoreButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    minHeight: 42,
+    marginHorizontal: 24,
+    borderRadius: 12,
+    backgroundColor: '#272B2F',
+  },
+  completedGoalsMoreText: {
+    color: '#C6F432',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  completedGoalsEmpty: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    minHeight: 76,
+    marginHorizontal: 24,
+    paddingHorizontal: 15,
+    borderRadius: 16,
+    backgroundColor: '#22272B',
+    borderWidth: 1,
+    borderColor: '#3A4248',
+  },
+  completedGoalsEmptyText: {
+    flex: 1,
+    color: '#A8B1B8',
+    fontSize: 13,
+    fontWeight: '600',
+    lineHeight: 18,
   },
   completedWeekModal: {
     flex: 1,
@@ -1658,10 +1890,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: '#272B2F',
   },
-  completedWeekMetrics: {
-    gap: 12,
-    paddingBottom: 24,
-  },
   completedWeekList: {
     gap: 12,
     paddingBottom: 24,
@@ -1699,40 +1927,103 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     marginTop: 5,
   },
-  completedWeekMetric: {
+  completedWeekDetailContent: {
+    gap: 16,
+    paddingBottom: 28,
+  },
+  completedWeekHero: {
+    padding: 18,
+    borderRadius: 20,
+    backgroundColor: '#22272B',
+    borderWidth: 1,
+    borderColor: '#3A4248',
+  },
+  completedWeekHeroHeading: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 92,
-    padding: 16,
+    gap: 12,
+  },
+  completedWeekHeroIcon: {
+    width: 48,
+    height: 48,
     borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#1E293B',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#C6F432',
   },
-  completedWeekMetricPurple: {
-    backgroundColor: '#624E8C',
+  completedWeekHeroCopy: {
+    flex: 1,
   },
-  completedWeekMetricGreen: {
-    backgroundColor: '#62A77C',
+  completedWeekHeroTitle: {
+    color: '#F8FAFC',
+    fontSize: 17,
+    fontWeight: '800',
   },
-  completedWeekMetricBlue: {
-    backgroundColor: '#668DC4',
+  completedWeekHeroActivity: {
+    color: '#A8B1B8',
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 4,
   },
-  completedWeekMetricRed: {
-    backgroundColor: '#C95C5C',
+  completedWeekHeroSessions: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 9,
+    marginTop: 18,
+    paddingTop: 15,
+    borderTopWidth: 1,
+    borderTopColor: '#394147',
   },
-  completedWeekMetricCopy: {
-    marginLeft: 16,
-  },
-  completedWeekMetricValue: {
-    color: '#FFFFFF',
-    fontSize: 29,
+  completedWeekHeroSessionCount: {
+    color: '#C6F432',
+    fontSize: 38,
+    lineHeight: 42,
     fontWeight: '900',
-    marginTop: 5,
   },
-  completedWeekMetricLabel: {
-    color: '#FFFFFF',
-    fontSize: 15,
+  completedWeekHeroSessionLabel: {
+    color: '#D5DADD',
+    fontSize: 13,
     fontWeight: '700',
+  },
+  completedWeekDetailHeading: {
+    color: '#F8FAFC',
+    fontSize: 16,
+    fontWeight: '800',
+    marginTop: 2,
+  },
+  completedWeekDetailGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  completedWeekDetailMetric: {
+    width: '48%',
+    minHeight: 116,
+    padding: 13,
+    borderRadius: 16,
+    backgroundColor: '#22272B',
+    borderWidth: 1,
+    borderColor: '#394147',
+    borderLeftWidth: 3,
+  },
+  completedWeekDetailMetricIcon: {
+    width: 33,
+    height: 33,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 9,
+  },
+  completedWeekDetailMetricLabel: {
+    color: '#A8B1B8',
+    fontSize: 11,
+    fontWeight: '700',
+    marginBottom: 4,
+  },
+  completedWeekDetailMetricValue: {
+    color: '#F8FAFC',
+    fontSize: 17,
+    fontWeight: '900',
   },
   sectionMeta: {
     color: '#64748B',

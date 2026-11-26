@@ -1,4 +1,5 @@
 export const WEEKLY_GOALS_KEY = 'weeklyGoalsByType';
+export const WEEKLY_CALORIES_GOAL_KEY = 'weeklyCaloriesGoal';
 export const COMPLETED_WEEKLY_GOALS_KEY = 'completedWeeklyGoals';
 
 export const DEFAULT_WEEKLY_GOALS = {
@@ -17,6 +18,8 @@ export const DEFAULT_WEEKLY_GOALS = {
     runningTime: 0,
   },
 };
+export const DEFAULT_WEEKLY_CALORIES_GOAL =
+  DEFAULT_WEEKLY_GOALS.indoor.calories + DEFAULT_WEEKLY_GOALS.walk.calories;
 
 export const normalizeStepsGoal = (value) => {
   if (value === null || value === undefined || value === '') return 0;
@@ -67,26 +70,48 @@ export const getRecordsForCurrentWeek = (records, dateValue = new Date()) => {
   });
 };
 
+export const getRecordsForLastSevenDays = (records, dateValue = new Date()) => {
+  const start = new Date(dateValue);
+  if (!Number.isFinite(start.getTime())) return [];
+
+  start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() - 6);
+
+  const end = new Date(dateValue);
+  end.setHours(23, 59, 59, 999);
+
+  return records.filter((record) => {
+    const recordTime = new Date(record.date).getTime();
+    return Number.isFinite(recordTime) && recordTime >= start.getTime() && recordTime <= end.getTime();
+  });
+};
+
+export const getCombinedCaloriesForLastSevenDays = (records, dateValue = new Date()) =>
+  getRecordsForLastSevenDays(records, dateValue).reduce((total, record) => {
+    const activityType = record.activityType || 'indoor';
+    if (activityType !== 'indoor' && activityType !== 'walk') return total;
+
+    const calories = Number.parseFloat(String(record.calories ?? 0).trim().replace(',', '.'));
+    return total + (Number.isFinite(calories) ? calories : 0);
+  }, 0);
+
+export const getWalkingStepsForLastSevenDays = (records, dateValue = new Date()) =>
+  getRecordsForLastSevenDays(records, dateValue).reduce((total, record) => {
+    if (record.activityType !== 'walk') return total;
+    return total + normalizeStepsGoal(record.steps);
+  }, 0);
+
 const getGoalNumber = (value) => {
   const parsed = Number(String(value ?? 0).trim().replace(',', '.'));
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
-export const areWeeklyGoalsComplete = (type, stats, goals) => {
+export const areWeeklyGoalsComplete = (_type, stats, goals) => {
   const requiredMetrics = [
     ['totalDistance', 'distance'],
     ['totalTime', 'time'],
     ['totalCalories', 'calories'],
   ];
-
-  if (type === 'walk') {
-    if (getGoalNumber(goals.runningTime) > 0) {
-      requiredMetrics.push(['totalRunningTime', 'runningTime']);
-    }
-    if (normalizeStepsGoal(goals.steps) > 0) {
-      requiredMetrics.push(['totalSteps', 'steps']);
-    }
-  }
 
   const activeGoals = requiredMetrics.filter(([, goalKey]) => getGoalNumber(goals[goalKey]) > 0);
   return activeGoals.length > 0 && activeGoals.every(([statKey, goalKey]) =>

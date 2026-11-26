@@ -1,6 +1,8 @@
   import React, { useState } from 'react';
   import { View, StyleSheet } from 'react-native';
   import { Stack } from 'expo-router';
+  import { BottomSheetModalProvider } from '@gorhom/bottom-sheet';
+  import { GestureHandlerRootView } from 'react-native-gesture-handler';
   import { BikeProvider } from '../src/context/BikeContext';
   import AnimatedSplash from '../src/components/AnimatedSplash';
  
@@ -10,21 +12,25 @@
 
 
     return (
-      <View style={styles.root}>
-        <BikeProvider>
-          {splashVisible ? (
-            <AnimatedSplash onFinish={() => setSplashVisible(false)} />
-          ) : (
-            <Stack
-              screenOptions={{
-                headerShown: false,
-                contentStyle: { backgroundColor: '#17191B' },
-                animation: 'fade',
-              }}
-            />
-          )}
-        </BikeProvider>
-      </View>
+      <GestureHandlerRootView style={styles.root}>
+        <BottomSheetModalProvider>
+          <View style={styles.root}>
+            <BikeProvider>
+              {splashVisible ? (
+                <AnimatedSplash onFinish={() => setSplashVisible(false)} />
+              ) : (
+                <Stack
+                  screenOptions={{
+                    headerShown: false,
+                    contentStyle: { backgroundColor: '#17191B' },
+                    animation: 'fade',
+                  }}
+                />
+              )}
+            </BikeProvider>
+          </View>
+        </BottomSheetModalProvider>
+      </GestureHandlerRootView>
     );
   }
 

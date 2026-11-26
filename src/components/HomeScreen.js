@@ -10,9 +10,15 @@ import {
   Animated,
   Easing,
 } from 'react-native';
+import {
+  BottomSheetBackdrop,
+  BottomSheetModal,
+  BottomSheetView,
+} from '@gorhom/bottom-sheet';
 import { useFocusEffect, useRouter } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { ProgressChart } from 'react-native-chart-kit';
+import Svg, { Circle } from 'react-native-svg';
 import { LinearGradient } from 'expo-linear-gradient';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { BikeContext } from '../context/BikeContext';
@@ -20,14 +26,18 @@ import NotificationBell from './NotificationBell';
 import { NotificationService } from '../utils/NotificationService';
 import WeeklyGoalCelebrationModal from './WeeklyGoalCelebrationModal';
 import WeeklyGoalsSetupModal from './WeeklyGoalsSetupModal';
-import { getExerciseStreak, listExerciseRecords } from '../utils/exerciseStorage';
+import { listExerciseRecords } from '../utils/exerciseStorage';
 import {
   DEFAULT_WEEKLY_GOALS,
   COMPLETED_WEEKLY_GOALS_KEY,
   WEEKLY_GOALS_KEY,
+  WEEKLY_CALORIES_GOAL_KEY,
+  DEFAULT_WEEKLY_CALORIES_GOAL,
   getMondayOfWeek,
   getNextMondayOfWeek,
   getRecordsForCurrentWeek,
+  getCombinedCaloriesForLastSevenDays,
+  getWalkingStepsForLastSevenDays,
   areWeeklyGoalsComplete,
   normalizeWeeklyGoals,
   normalizeStepsGoal,
@@ -44,7 +54,6 @@ const parseDecimalValue = (value) => {
   const parsed = parseFloat(normalized);
   return Number.isFinite(parsed) ? parsed : 0;
 };
-
 const parseStepsValue = normalizeStepsGoal;
 
 const formatIntegerPtBr = (value) => new Intl.NumberFormat('pt-BR').format(Math.round(value || 0));
@@ -55,6 +64,51 @@ const formatWorkoutMinutes = (value) => {
   if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
   return `${minutes} min`;
 };
+const STEP_RING_SIZE = 100;
+const STEP_RING_CENTER = STEP_RING_SIZE / 2;
+const STEP_RING_RADIUS = 41;
+const STEP_RING_CIRCUMFERENCE = 2 * Math.PI * STEP_RING_RADIUS;
+
+function StepsGoalRing({ current, goal }) {
+  const progress = goal > 0 ? Math.min(current / goal, 1) : 0;
+  const accessibilityLabel = goal > 0
+    ? `Meta de ${formatIntegerPtBr(goal)} passos; ${formatIntegerPtBr(current)} realizados`
+    : `Meta de passos não definida; ${formatIntegerPtBr(current)} realizados`;
+
+  return (
+    <View style={styles.stepsGoalRing} accessibilityRole="image" accessibilityLabel={accessibilityLabel}>
+      <Svg width={STEP_RING_SIZE} height={STEP_RING_SIZE}>
+        <Circle
+          cx={STEP_RING_CENTER}
+          cy={STEP_RING_CENTER}
+          r={STEP_RING_RADIUS}
+          fill="none"
+          stroke="#E4ECF8"
+          strokeWidth={8}
+        />
+        <Circle
+          cx={STEP_RING_CENTER}
+          cy={STEP_RING_CENTER}
+          r={STEP_RING_RADIUS}
+          fill="none"
+          stroke="#3478F6"
+          strokeWidth={8}
+          strokeDasharray={`${STEP_RING_CIRCUMFERENCE} ${STEP_RING_CIRCUMFERENCE}`}
+          strokeDashoffset={STEP_RING_CIRCUMFERENCE * (1 - progress)}
+          strokeLinecap="round"
+          rotation={-90}
+          origin={`${STEP_RING_CENTER},${STEP_RING_CENTER}`}
+        />
+      </Svg>
+      <View style={styles.stepsRingCenter}>
+        <Text style={styles.stepsRingGoal}>
+          {goal > 0 ? formatIntegerPtBr(goal) : '—'}
+        </Text>
+        <Text style={styles.stepsRingCaption}>{goal > 0 ? 'meta' : 'sem meta'}</Text>
+      </View>
+    </View>
+  );
+}
 const getLocalDateKey = (date) =>
   `${date.getFullYear()}-${`${date.getMonth() + 1}`.padStart(2, '0')}-${`${date.getDate()}`.padStart(2, '0')}`;
 const getLongestExerciseStreak = (exerciseRecords) => {
@@ -89,7 +143,11 @@ export default function HomeScreen() {
   const [greeting, setGreeting] = useState('Painel');
   const [headerHeight, setHeaderHeight] = useState(0);
   const [showGoalsSetup, setShowGoalsSetup] = useState(false);
-  const [insightProgressTrackWidth, setInsightProgressTrackWidth] = useState(0);
+  const [weeklyCaloriesGoal, setWeeklyCaloriesGoal] = useState(DEFAULT_WEEKLY_CALORIES_GOAL);
+  const [caloriesProgressTrackWidth, setCaloriesProgressTrackWidth] = useState(0);
+  const latestActivitySheetRef = useRef(null);
+  const openHistoryAfterSheetDismissRef = useRef(false);
+  const activitySheetSnapPoints = React.useMemo(() => ['45%', '62%'], []);
   const [weeklyStatsByType, setWeeklyStatsByType] = useState({
     indoor: {
       totalDistance: 0,
@@ -117,18 +175,42 @@ export default function HomeScreen() {
   const goalsCompletedByTypeRef = useRef({ indoor: false, walk: false });
   const goalsCelebrationDismissedByTypeRef = useRef({ indoor: false, walk: false });
   const activityCardPress = useRef(new Animated.Value(0)).current;
-  const insightProgressAnimation = useRef(new Animated.Value(0)).current;
+  const caloriesProgressAnimation = useRef(new Animated.Value(0)).current;
   const { refreshTrigger, triggerRefresh } = useContext(BikeContext);
+  const renderActivitySheetBackdrop = React.useCallback(
+    (props) => (
+      <BottomSheetBackdrop
+        {...props}
+        appearsOnIndex={0}
+        disappearsOnIndex={-1}
+        pressBehavior="close"
+      />
+    ),
+    []
+  );
+  const openLatestActivityHistory = () => {
+    if (!latestRecord) return;
+    openHistoryAfterSheetDismissRef.current = true;
+    latestActivitySheetRef.current?.dismiss();
+  };
+  const handleLatestActivitySheetDismiss = () => {
+    if (!openHistoryAfterSheetDismissRef.current) return;
+    openHistoryAfterSheetDismissRef.current = false;
+    if (!latestRecord) return;
+    router.push({
+      pathname: '/(tabs)/history',
+      params: { recordId: String(latestRecord.id) },
+    });
+  };
   const activityCardBackground = activityCardPress.interpolate({
     inputRange: [0, 1],
     outputRange: ['#212529', '#2B3035'],
   });
-  const insightProgressWidth = insightProgressAnimation.interpolate({
+  const caloriesProgressWidth = caloriesProgressAnimation.interpolate({
     inputRange: [0, 100],
-    outputRange: [0, insightProgressTrackWidth],
+    outputRange: [0, caloriesProgressTrackWidth],
     extrapolate: 'clamp',
   });
-
   useFocusEffect(
     React.useCallback(() => {
       let isFocused = true;
@@ -177,8 +259,26 @@ export default function HomeScreen() {
 
   const loadWeeklyGoals = async () => {
     try {
-      const savedGoals = await AsyncStorage.getItem(WEEKLY_GOALS_KEY);
-      setWeeklyGoalsByType(normalizeWeeklyGoals(savedGoals ? JSON.parse(savedGoals) : null));
+      const [savedGoals, savedCaloriesGoal] = await Promise.all([
+        AsyncStorage.getItem(WEEKLY_GOALS_KEY),
+        AsyncStorage.getItem(WEEKLY_CALORIES_GOAL_KEY),
+      ]);
+      const normalizedGoals = normalizeWeeklyGoals(savedGoals ? JSON.parse(savedGoals) : null);
+      setWeeklyGoalsByType(normalizedGoals);
+      const defaultCaloriesGoal = (
+        parseDecimalValue(normalizedGoals.indoor.calories)
+        + parseDecimalValue(normalizedGoals.walk.calories)
+      );
+      setWeeklyCaloriesGoal(defaultCaloriesGoal);
+
+      if (savedCaloriesGoal !== null) {
+        const parsedCaloriesGoal = parseDecimalValue(savedCaloriesGoal);
+        if (parsedCaloriesGoal > 0) {
+          setWeeklyCaloriesGoal(parsedCaloriesGoal);
+        } else {
+          console.error('Invalid saved weekly calorie goal:', savedCaloriesGoal);
+        }
+      }
     } catch (error) {
       console.error('Error loading weekly goals:', error);
     } finally {
@@ -443,8 +543,6 @@ export default function HomeScreen() {
     return { labels, data };
   };
 
-  const getStreak = () => getExerciseStreak(records);
-
   const getProgressPercentage = (current, goal) => {
     const currentValue = parseDecimalValue(current);
     const goalValue = parseDecimalValue(goal);
@@ -472,12 +570,7 @@ export default function HomeScreen() {
       month: 'short',
     })}`
     : 'Nenhuma atividade registrada ainda';
-  const currentStreak = getStreak();
   const longestStreak = getLongestExerciseStreak(records);
-  const streakCaption =
-    currentStreak > 0
-      ? `Continue assim, faltam ${Math.max(longestStreak - currentStreak, 0)} dias para bater seu recorde.`
-      : 'Dias consecutivos com exercício. Treine hoje para começar.';
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   const weekDays = Array.from({ length: 7 }, (_, index) => {
@@ -486,7 +579,16 @@ export default function HomeScreen() {
     return {
       date,
       key: getLocalDateKey(date),
-      label: ['S', 'T', 'Q', 'Q', 'S', 'S', 'D'][index],
+      label: ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'][index],
+      accessibilityLabel: [
+        'segunda-feira',
+        'terça-feira',
+        'quarta-feira',
+        'quinta-feira',
+        'sexta-feira',
+        'sábado',
+        'domingo',
+      ][index],
     };
   });
   const completedWeekDays = new Set(
@@ -495,50 +597,36 @@ export default function HomeScreen() {
       .filter((date) => Number.isFinite(date.getTime()))
       .map(getLocalDateKey)
   );
-  const insightWeekStart = getMondayOfWeek().getTime();
-  const insightWeekEnd = getNextMondayOfWeek().getTime();
-  const insightWeeklyRecords = records.filter((record) => {
-    const recordDate = new Date(record.date).getTime();
-    return (
-      record.activityType === activeTracker &&
-      Number.isFinite(recordDate) &&
-      recordDate >= insightWeekStart &&
-      recordDate < insightWeekEnd
-    );
-  });
-  const timeGoal = parseDecimalValue(activeWeeklyGoals.time);
-  const weeklyTime = insightWeeklyRecords.reduce(
-    (total, record) => total + parseDecimalValue(record.time),
-    0
-  );
-  const insightPercent = timeGoal > 0 ? Math.round((weeklyTime / timeGoal) * 100) : 0;
-  const insightProgressPercent = timeGoal > 0 ? Math.min((weeklyTime / timeGoal) * 100, 100) : 0;
-  const insightTitle =
-    insightPercent >= 100
-      ? 'Meta de tempo batida'
-      : insightPercent > 0
-        ? `Você já completou ${insightPercent}% da meta de tempo`
-        : `Você está em ${insightPercent}% da meta de tempo`;
-  const insightSupportingCopy =
-    insightPercent >= 100
-      ? 'Parabéns! Você superou sua meta de tempo nesta semana.'
-      : insightPercent > 0
-        ? `Faltam ${formatIntegerPtBr(Math.max(timeGoal - weeklyTime, 0))} min para alcançar sua meta esta semana.`
-        : `${insightWeeklyRecords.length} ${
-          insightWeeklyRecords.length === 1 ? 'sessão' : 'sessões'
-        } nesta semana. Que tal 30 min hoje?`;
-  const insightProgressLabel = `${formatIntegerPtBr(weeklyTime)}/${formatIntegerPtBr(timeGoal)} min`;
-  const insightProgressTarget =
-    insightProgressPercent > 0 ? Math.max(insightProgressPercent, 2) : 0;
+  const caloriesLastSevenDays = getCombinedCaloriesForLastSevenDays(records);
+  const stepsLastSevenDays = getWalkingStepsForLastSevenDays(records);
+  const walkingStepsGoal = parseStepsValue(weeklyGoalsByType.walk.steps);
+  const stepsRemaining = Math.max(walkingStepsGoal - stepsLastSevenDays, 0);
+  const stepsSupportingText = walkingStepsGoal === 0
+    ? 'Defina uma meta semanal de passos.'
+    : stepsLastSevenDays >= walkingStepsGoal
+      ? 'Meta alcançada nos últimos 7 dias.'
+      : `Faltam ${formatIntegerPtBr(stepsRemaining)} passos para a meta.`;
+  const caloriesProgressPercent = weeklyCaloriesGoal > 0
+    ? Math.min((caloriesLastSevenDays / weeklyCaloriesGoal) * 100, 100)
+    : 0;
+  const caloriesProgressTarget = caloriesProgressPercent > 0
+    ? Math.max(caloriesProgressPercent, 2)
+    : 0;
+  const caloriesRemaining = Math.max(weeklyCaloriesGoal - caloriesLastSevenDays, 0);
+  const caloriesSupportingText = caloriesLastSevenDays >= weeklyCaloriesGoal
+    ? 'Meta alcançada nos últimos 7 dias.'
+    : caloriesLastSevenDays > 0
+      ? `Faltam ${formatIntegerPtBr(caloriesRemaining)} kcal para alcançar a meta.`
+      : 'Registre uma atividade para começar a contagem.';
 
   useEffect(() => {
-    Animated.timing(insightProgressAnimation, {
-      toValue: insightProgressTarget,
+    Animated.timing(caloriesProgressAnimation, {
+      toValue: caloriesProgressTarget,
       duration: 600,
       easing: Easing.out(Easing.ease),
       useNativeDriver: false,
     }).start();
-  }, [insightProgressTarget, insightProgressAnimation]);
+  }, [caloriesProgressTarget, caloriesProgressAnimation]);
 
   const animateActivityCardPress = (toValue) => {
     Animated.timing(activityCardPress, {
@@ -831,14 +919,8 @@ export default function HomeScreen() {
           disabled={!latestRecord}
           activeOpacity={1}
           accessibilityRole="button"
-          accessibilityLabel={latestRecord ? `Abrir ${latestRecordLabel} no Histórico` : undefined}
-          onPress={() =>
-            latestRecord &&
-            router.push({
-              pathname: '/(tabs)/history',
-              params: { recordId: String(latestRecord.id) },
-            })
-          }
+          accessibilityLabel={latestRecord ? `Ver detalhes de ${latestRecordLabel}` : undefined}
+          onPress={() => latestRecord && latestActivitySheetRef.current?.present()}
           onPressIn={() => animateActivityCardPress(1)}
           onPressOut={() => animateActivityCardPress(0)}
         >
@@ -857,7 +939,7 @@ export default function HomeScreen() {
                   {latestRecordLabel}
                 </Text>
               </View>
-              <Ionicons name="chevron-forward" size={20} color="#94A3B8" />
+              <Ionicons name="chevron-up" size={20} color="#94A3B8" />
             </View>
             <View style={styles.homeCardDivider} />
             <View style={styles.activityStatsRow}>
@@ -891,83 +973,216 @@ export default function HomeScreen() {
           </Animated.View>
         </TouchableOpacity>
 
-        <View style={styles.homeCard}>
-          <View style={styles.streakHeader}>
-            <Text style={styles.streakTitle}>Sequência semanal</Text>
-            <View style={styles.streakPill}>
-              <Ionicons name="flame" size={16} color="#C6F432" />
-              <Text style={styles.streakPillText}>
-                {currentStreak} {currentStreak === 1 ? 'dia' : 'dias'}
+        <View style={[styles.homeCard, styles.streakCard]}>
+          <Text style={styles.streakTitle} accessibilityRole="header">
+            Sequência semanal
+          </Text>
+          <View style={styles.streakOverviewRow}>
+            <View style={styles.streakRecordTile}>
+              <View style={styles.streakIconWrap}>
+                <Ionicons name="pulse-outline" size={25} color="#FFFFFF" />
+              </View>
+              <View style={styles.streakRecordValueRow}>
+                <Text style={styles.streakRecordValue} numberOfLines={1} adjustsFontSizeToFit>
+                  {formatIntegerPtBr(longestStreak)}
+                </Text>
+                <Text style={styles.streakRecordUnit}>
+                  {longestStreak === 1 ? 'dia' : 'dias'}
+                </Text>
+              </View>
+              <Text style={styles.streakRecordCaption}>maior sequência</Text>
+            </View>
+            <View style={styles.streakDetails}>
+              <View style={styles.streakLifetime}>
+                <Text style={styles.streakLifetimeValue} numberOfLines={1} adjustsFontSizeToFit>
+                  {formatIntegerPtBr(records.length)}
+                </Text>
+                <Text style={styles.streakLifetimeLabel}>exercícios no total</Text>
+              </View>
+              <View style={styles.streakDaysRow}>
+                {weekDays.map(({ date, key, label, accessibilityLabel }) => {
+                  const hasWorkout = completedWeekDays.has(key);
+                  const isToday = date.getTime() === today.getTime();
+                  return (
+                    <View
+                      key={key}
+                      style={styles.streakDay}
+                      accessible
+                      accessibilityLabel={`${accessibilityLabel}: ${hasWorkout ? 'atividade registrada' : 'sem atividade'}`}
+                    >
+                      <View
+                        style={[
+                          styles.streakDayCircle,
+                          hasWorkout
+                            ? styles.streakDayCompleted
+                            : isToday
+                              ? styles.streakDayToday
+                              : styles.streakDayInactive,
+                        ]}
+                      >
+                        {hasWorkout && (
+                          <Ionicons name="checkmark" size={13} color="#FFFFFF" />
+                        )}
+                      </View>
+                      <Text
+                        style={[
+                          styles.streakDayLabel,
+                          hasWorkout
+                            ? styles.streakDayLabelCompleted
+                            : isToday
+                              ? styles.streakTodayText
+                              : styles.streakDayLabelInactive,
+                        ]}
+                      >
+                        {label}
+                      </Text>
+                    </View>
+                  );
+                })}
+              </View>
+            </View>
+          </View>
+        </View>
+
+        <View style={styles.caloriesCard}>
+          <View style={styles.caloriesCardHeader}>
+            <View style={styles.caloriesIdentity}>
+              <View style={styles.caloriesIcon}>
+                <Ionicons name="flame" size={25} color="#C6F432" />
+              </View>
+              <View style={styles.caloriesCardCopy}>
+                <Text style={styles.caloriesTitle}>Calorias</Text>
+                <Text style={styles.caloriesSubtitle} numberOfLines={1}>
+                  Indoor + caminhada · últimos 7 dias
+                </Text>
+              </View>
+            </View>
+          </View>
+
+          <View style={styles.caloriesValueRow}>
+            <Text style={styles.caloriesCurrentValue}>
+              {formatIntegerPtBr(caloriesLastSevenDays)}
+            </Text>
+            <Text style={styles.caloriesUnit}>kcal</Text>
+            <View style={styles.caloriesGoalPill}>
+              <Text style={styles.caloriesGoalValue}>
+                de {formatIntegerPtBr(weeklyCaloriesGoal)} kcal
               </Text>
             </View>
           </View>
-          <View style={styles.streakDaysRow}>
-            {weekDays.map(({ date, key, label }) => {
-              const hasWorkout = completedWeekDays.has(key);
-              const isToday = date.getTime() === today.getTime();
-              return (
-                <View key={key} style={styles.streakDay}>
-                  <View
-                    style={[
-                      styles.streakDayCircle,
-                      hasWorkout
-                        ? styles.streakDayCompleted
-                        : isToday
-                          ? styles.streakDayToday
-                          : styles.streakDayInactive,
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.streakDayLetter,
-                        hasWorkout
-                          ? styles.streakDayLetterCompleted
-                          : isToday
-                            ? styles.streakTodayText
-                            : styles.streakDayLetterInactive,
-                      ]}
-                    >
-                      {label}
-                    </Text>
-                  </View>
-                  <Text style={[styles.streakTodayCaption, isToday && !hasWorkout && styles.streakTodayText]}>
-                    {isToday && !hasWorkout ? 'Hoje' : ''}
-                  </Text>
-                </View>
-              );
-            })}
+
+          <Text style={styles.caloriesSupportingText}>{caloriesSupportingText}</Text>
+
+          <View style={styles.caloriesProgressHeader}>
+            <Text style={styles.caloriesProgressLabel}>Progresso da meta</Text>
+            <Text style={styles.caloriesProgressValue}>
+              {formatIntegerPtBr(caloriesLastSevenDays)} / {formatIntegerPtBr(weeklyCaloriesGoal)} kcal
+            </Text>
           </View>
-          <Text style={styles.streakCaption}>{streakCaption}</Text>
+          <View
+            style={styles.caloriesProgressTrack}
+            onLayout={(event) => setCaloriesProgressTrackWidth(event.nativeEvent.layout.width)}
+          >
+            <Animated.View style={[styles.caloriesProgressFill, { width: caloriesProgressWidth }]} />
+          </View>
         </View>
 
-        <View style={styles.insightCard}>
-          <View style={styles.insightHeader}>
-            <View style={styles.insightIcon}>
-              <Ionicons name="bulb-outline" size={22} color="#C6F432" />
-            </View>
-            <View style={styles.insightCopy}>
-              <Text style={styles.homeCardCaption}>Insight da semana</Text>
-              <Text style={styles.insightTitle}>{insightTitle}</Text>
-              <Text style={styles.insightSupportingCopy}>{insightSupportingCopy}</Text>
+        <View style={styles.caloriesCard}>
+          <View style={styles.caloriesCardHeader}>
+            <View style={styles.caloriesIdentity}>
+              <View style={styles.caloriesIcon}>
+                <Ionicons name="footsteps" size={25} color="#3478F6" />
+              </View>
+              <View style={styles.caloriesCardCopy}>
+                <Text style={styles.caloriesTitle}>Total de passos</Text>
+                <Text style={styles.caloriesSubtitle} numberOfLines={1}>
+                  Caminhada · últimos 7 dias
+                </Text>
+              </View>
             </View>
           </View>
-          <View style={styles.insightProgressRow}>
-            <View
-              style={styles.insightProgressTrack}
-              onLayout={(event) =>
-                setInsightProgressTrackWidth(event.nativeEvent.layout.width)
-              }
-            >
-              <Animated.View
-                style={[styles.insightProgressFill, { width: insightProgressWidth }]}
-              />
+
+          <View style={styles.stepsMetricsRow}>
+            <View style={styles.stepsNumberCopy}>
+              <View style={styles.stepsValueRow}>
+                <Text style={styles.stepsCurrentValue}>
+                  {formatIntegerPtBr(stepsLastSevenDays)}
+                </Text>
+                <Text style={styles.stepsUnit}>passos</Text>
+              </View>
+              <Text style={styles.stepsSupportingText}>{stepsSupportingText}</Text>
             </View>
-            <Text style={styles.insightProgressLabel}>{insightProgressLabel}</Text>
+            <StepsGoalRing current={stepsLastSevenDays} goal={walkingStepsGoal} />
           </View>
         </View>
       </View>
       <View style={{ height: 40 }} />
     </ScrollView>
+    <BottomSheetModal
+      ref={latestActivitySheetRef}
+      index={0}
+      snapPoints={activitySheetSnapPoints}
+      enablePanDownToClose
+      backdropComponent={renderActivitySheetBackdrop}
+      backgroundStyle={styles.activitySheetBackground}
+      handleIndicatorStyle={styles.activitySheetHandle}
+      onDismiss={handleLatestActivitySheetDismiss}
+    >
+      <BottomSheetView style={styles.activitySheetContent}>
+        <View style={styles.activitySheetHeader}>
+          <View style={styles.activitySheetHeading}>
+            <Text style={styles.activitySheetEyebrow}>RESUMO DA ATIVIDADE</Text>
+            <Text style={styles.activitySheetTitle}>{latestRecordLabel}</Text>
+          </View>
+          <TouchableOpacity
+            style={styles.activitySheetCloseButton}
+            onPress={() => latestActivitySheetRef.current?.dismiss()}
+            accessibilityRole="button"
+            accessibilityLabel="Fechar resumo da atividade"
+          >
+            <Ionicons name="close" size={20} color="#E2E8F0" />
+          </TouchableOpacity>
+        </View>
+
+        <View style={styles.activitySheetStatsRow}>
+          <View style={styles.activitySheetStat}>
+            <Text style={styles.activitySheetStatLabel}>Tempo</Text>
+            <Text style={styles.activitySheetStatValue}>
+              {formatWorkoutMinutes(latestRecord?.time)}
+            </Text>
+          </View>
+          <View style={styles.activitySheetStat}>
+            <Text style={styles.activitySheetStatLabel}>Distância</Text>
+            <Text style={styles.activitySheetStatValue}>
+              {formatDecimalPtBr(parseDecimalValue(latestRecord?.distance))} km
+            </Text>
+          </View>
+        </View>
+        <View style={styles.activitySheetStatsRow}>
+          <View style={styles.activitySheetStat}>
+            <Text style={styles.activitySheetStatLabel}>Velocidade</Text>
+            <Text style={styles.activitySheetStatValue}>
+              {formatDecimalPtBr(parseDecimalValue(latestRecord?.speed))} km/h
+            </Text>
+          </View>
+          <View style={styles.activitySheetStat}>
+            <Text style={styles.activitySheetStatLabel}>Calorias</Text>
+            <Text style={styles.activitySheetStatValue}>
+              {formatIntegerPtBr(parseDecimalValue(latestRecord?.calories))} kcal
+            </Text>
+          </View>
+        </View>
+
+        <TouchableOpacity
+          style={styles.activitySheetHistoryButton}
+          onPress={openLatestActivityHistory}
+          accessibilityRole="button"
+        >
+          <Text style={styles.activitySheetHistoryButtonText}>Ver no histórico</Text>
+          <Ionicons name="arrow-forward" size={18} color="#17191B" />
+        </TouchableOpacity>
+      </BottomSheetView>
+    </BottomSheetModal>
     </View>
   );
 }
@@ -1200,6 +1415,98 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     padding: 16,
   },
+  streakCard: {
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#F3D1D4',
+    shadowColor: '#7F1D1D',
+    shadowOffset: { width: 0, height: 5 },
+    shadowOpacity: 0.08,
+    shadowRadius: 12,
+    elevation: 2,
+  },
+  activitySheetBackground: {
+    backgroundColor: '#17191B',
+    borderRadius: 26,
+  },
+  activitySheetHandle: {
+    width: 42,
+    backgroundColor: '#64748B',
+  },
+  activitySheetContent: {
+    flex: 1,
+    paddingHorizontal: 24,
+    paddingTop: 6,
+    paddingBottom: 24,
+    gap: 12,
+  },
+  activitySheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  activitySheetHeading: {
+    flex: 1,
+  },
+  activitySheetEyebrow: {
+    color: '#C6F432',
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1,
+    marginBottom: 4,
+  },
+  activitySheetTitle: {
+    color: '#FFFFFF',
+    fontSize: 17,
+    fontWeight: '600',
+  },
+  activitySheetCloseButton: {
+    width: 36,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 18,
+    backgroundColor: '#272B2F',
+    marginLeft: 12,
+  },
+  activitySheetStatsRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  activitySheetStat: {
+    flex: 1,
+    minHeight: 76,
+    justifyContent: 'center',
+    padding: 14,
+    borderRadius: 16,
+    backgroundColor: '#212529',
+  },
+  activitySheetStatLabel: {
+    color: '#94A3B8',
+    fontSize: 12,
+    marginBottom: 6,
+  },
+  activitySheetStatValue: {
+    color: '#FFFFFF',
+    fontSize: 17,
+    fontWeight: '700',
+  },
+  activitySheetHistoryButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginTop: 4,
+    paddingVertical: 15,
+    borderRadius: 16,
+    backgroundColor: '#C6F432',
+  },
+  activitySheetHistoryButtonText: {
+    color: '#17191B',
+    fontSize: 15,
+    fontWeight: '700',
+  },
   activityHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1270,135 +1577,296 @@ const styles = StyleSheet.create({
     lineHeight: 16,
     marginTop: 3,
   },
-  streakHeader: {
+  streakTitle: {
+    color: '#17191B',
+    fontSize: 15,
+    fontWeight: '700',
+    marginBottom: 12,
+  },
+  streakOverviewRow: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    gap: 12,
+  },
+  streakRecordTile: {
+    width: 104,
+    aspectRatio: 1,
+    alignSelf: 'center',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
+    paddingVertical: 6,
+    borderRadius: 17,
+    backgroundColor: '#D9434D',
+  },
+  streakIconWrap: {
+    width: 32,
+    height: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 13,
+    backgroundColor: '#17191B',
+    marginBottom: 5,
+  },
+  streakRecordValueRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'center',
+    gap: 4,
+  },
+  streakRecordValue: {
+    color: '#FFFFFF',
+    fontSize: 24,
+    lineHeight: 28,
+    fontWeight: '900',
+  },
+  streakRecordUnit: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  streakRecordCaption: {
+    color: '#FFE7E8',
+    fontSize: 9,
+    lineHeight: 11,
+    textAlign: 'center',
+    marginTop: 3,
+  },
+  streakDetails: {
+    flex: 1,
+    minWidth: 0,
+    justifyContent: 'space-between',
+    paddingVertical: 2,
+  },
+  streakLifetime: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 12,
+  },
+  streakLifetimeValue: {
+    color: '#17191B',
+    fontSize: 30,
+    lineHeight: 34,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  streakLifetimeLabel: {
+    color: '#6B7280',
+    fontSize: 11,
+    lineHeight: 15,
+    marginTop: 1,
+    textAlign: 'center',
+  },
+  streakDaysRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 2,
+  },
+  streakDay: {
+    alignItems: 'center',
+    flex: 1,
+    minWidth: 0,
+  },
+  streakDayCircle: {
+    width: 23,
+    height: 23,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  streakDayCompleted: {
+    backgroundColor: '#D9434D',
+  },
+  streakDayToday: {
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#D9434D',
+  },
+  streakDayInactive: {
+    backgroundColor: '#FCE8E9',
+  },
+  streakDayLabel: {
+    fontSize: 9,
+    lineHeight: 12,
+    fontWeight: '700',
+    marginTop: 5,
+  },
+  streakDayLabelCompleted: {
+    color: '#B4232D',
+  },
+  streakDayLabelInactive: {
+    color: '#6B7280',
+  },
+  streakTodayText: {
+    color: '#B4232D',
+  },
+  caloriesCard: {
+    backgroundColor: '#FFFFFF',
+    borderColor: '#E5E7EB',
+    borderWidth: 1,
+    borderRadius: 24,
+    padding: 20,
+    minHeight: 230,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.06,
+    shadowRadius: 14,
+    elevation: 2,
+  },
+  caloriesIcon: {
+    width: 44,
+    height: 44,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#111315',
+  },
+  caloriesCardHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     marginBottom: 16,
   },
-  streakTitle: {
-    color: '#FFFFFF',
-    fontSize: 15,
-    fontWeight: '500',
-  },
-  streakPill: {
+  caloriesIdentity: {
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-  },
-  streakPillText: {
-    color: '#C6F432',
-    fontSize: 13,
-    fontWeight: '500',
-  },
-  streakDaysRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-  },
-  streakDay: {
     alignItems: 'center',
     flex: 1,
+    marginRight: 10,
   },
-  streakDayCircle: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 7,
+  caloriesCardCopy: {
+    flex: 1,
+    marginLeft: 12,
   },
-  streakDayCompleted: {
-    backgroundColor: '#C6F432',
+  caloriesTitle: {
+    color: '#111315',
+    fontSize: 16,
+    fontWeight: '700',
   },
-  streakDayToday: {
-    backgroundColor: '#2B3035',
+  caloriesSubtitle: {
+    color: '#62676D',
+    fontSize: 12,
+    marginTop: 2,
   },
-  streakDayInactive: {
-    backgroundColor: '#2B3035',
+  caloriesValueRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    flexWrap: 'wrap',
+    columnGap: 8,
   },
-  streakDayLetter: {
+  caloriesCurrentValue: {
+    color: '#111315',
+    fontSize: 44,
+    fontWeight: '800',
+    letterSpacing: -1,
+    lineHeight: 52,
+  },
+  caloriesUnit: {
+    color: '#4B5055',
+    fontSize: 19,
+    fontWeight: '500',
+    marginLeft: -3,
+  },
+  caloriesGoalPill: {
+    borderRadius: 999,
+    backgroundColor: '#F1F3F4',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    marginLeft: 2,
+  },
+  caloriesGoalValue: {
+    color: '#30343A',
     fontSize: 12,
     fontWeight: '600',
   },
-  streakDayLetterCompleted: {
-    color: '#17191B',
+  caloriesSupportingText: {
+    color: '#62676D',
+    fontSize: 13,
+    lineHeight: 18,
+    marginTop: 6,
   },
-  streakDayLetterInactive: {
-    color: '#94A3B8',
-  },
-  streakTodayCaption: {
-    color: 'transparent',
-    fontSize: 10,
-    lineHeight: 14,
-    marginTop: 3,
-  },
-  streakTodayText: {
-    color: '#C6F432',
-  },
-  streakCaption: {
-    color: '#94A3B8',
-    fontSize: 12,
-    lineHeight: 17,
-    marginTop: 10,
-  },
-  insightCard: {
-    backgroundColor: '#212529',
-    borderRadius: 20,
-    padding: 16,
-  },
-  insightHeader: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-  },
-  insightIcon: {
-    width: 40,
-    height: 40,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: 12,
-  },
-  insightCopy: {
-    flex: 1,
-  },
-  insightTitle: {
-    color: '#FFFFFF',
-    fontSize: 15,
-    lineHeight: 20,
-    fontWeight: '500',
-    marginTop: 1,
-  },
-  insightSupportingCopy: {
-    color: '#94A3B8',
-    fontSize: 12,
-    lineHeight: 17,
-    marginTop: 3,
-  },
-  insightProgressRow: {
+  caloriesProgressHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    marginTop: 16,
+    justifyContent: 'space-between',
+    gap: 8,
+    marginTop: 20,
+    marginBottom: 8,
   },
-  insightProgressTrack: {
-    flex: 1,
-    height: 6,
-    borderRadius: 3,
+  caloriesProgressLabel: {
+    flexShrink: 1,
+    color: '#62676D',
+    fontSize: 12,
+  },
+  caloriesProgressValue: {
+    flexShrink: 1,
+    color: '#111315',
+    fontSize: 12,
+    fontWeight: '700',
+    textAlign: 'right',
+  },
+  caloriesProgressTrack: {
+    height: 8,
+    borderRadius: 999,
     overflow: 'hidden',
-    backgroundColor: '#2B3035',
+    backgroundColor: '#E6E9EB',
   },
-  insightProgressFill: {
+  caloriesProgressFill: {
     height: '100%',
-    borderRadius: 3,
+    borderRadius: 999,
     backgroundColor: '#C6F432',
   },
-  insightProgressLabel: {
-    color: '#94A3B8',
+  stepsMetricsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  stepsNumberCopy: {
+    flex: 1,
+    marginRight: 12,
+  },
+  stepsValueRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    flexWrap: 'wrap',
+    columnGap: 6,
+  },
+  stepsCurrentValue: {
+    color: '#111315',
+    fontSize: 36,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+    lineHeight: 44,
+  },
+  stepsUnit: {
+    color: '#62676D',
     fontSize: 12,
-    lineHeight: 16,
+  },
+  stepsSupportingText: {
+    color: '#62676D',
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 4,
+  },
+  stepsGoalRing: {
+    width: STEP_RING_SIZE,
+    height: STEP_RING_SIZE,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepsRingCenter: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepsRingGoal: {
+    color: '#20252B',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  stepsRingCaption: {
+    color: '#7A848F',
+    fontSize: 10,
+    marginTop: 2,
   },
   glassStatCard: {
     backgroundColor: '#040404',
